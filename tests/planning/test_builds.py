@@ -754,7 +754,10 @@ def cannot_give_a_snapshot(world, at, condition: str) -> str:
             world.tag(p, TAG)
         return TAG
     if condition == "buildkite":
-        world.facts[project] = PipelineFacts(url(project), False)
+        world.facts[project] = PipelineFacts(url(project), False, False)
+    elif condition == "no-pipeline-py":
+        world.facts[project] = PipelineFacts(url(project), True, False)
+        world.projects[project].pipeline_py = None
     elif condition == "shape":
         world.projects[project].pipeline_py = SHAPED.replace(b"run(", b"print(")
     else:
@@ -763,15 +766,23 @@ def cannot_give_a_snapshot(world, at, condition: str) -> str:
     return "master"
 
 
-CONDITIONS = ("buildkite", "shape", "latest", "untagged", "latest-on-master-only")
+CONDITIONS = (
+    "buildkite",
+    "no-pipeline-py",
+    "shape",
+    "latest",
+    "untagged",
+    "latest-on-master-only",
+)
 
 
 @pytest.mark.parametrize("lower_project, condition", paired(LOWER_PROJECTS, CONDITIONS), ids=str)
 def test_a_dependency_that_cannot_give_a_snapshot_stops_the_plan(worlds, lower_project, condition):
     """A dependency that cannot give what the plan needs fails the root build before anything
     is triggered: no plan, no trigger, no compile, nothing stored. A snapshot dependency
-    cannot when Buildkite's configuration does not run its pipeline.py, that file lacks the
-    runner's call, it takes a project as latest successful, or under a root build at a tag
+    cannot when Buildkite's configuration runs no generator, or none for a commit without a
+    pipeline.py, as its commit is, its pipeline.py lacks the runner's call, it takes a project
+    as latest successful, or under a root build at a tag
     its repository lacks the tag; a latest successful one, under a root build at a tag, when
     the latest files of the tag's name name no key of it, although master's do."""
     world = worlds(lower_project.graph)

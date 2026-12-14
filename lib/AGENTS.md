@@ -121,7 +121,7 @@ only `cli.py` reaches it.
 - An entry of the pipeline's own project takes from the job's own build when it
   writes no `git_ref` or the build's own. Such an entry must name its steps,
   because a job cannot know which steps of its own build have uploaded. The
-  runner writes that list into a `pipeline.py` pipeline.
+  runner writes that list into a pipeline that it generates.
 - "No file matched" is judged over a whole entry, as one platform. An entry
   fails only when none of its steps gives a file. The steps are fetched in the
   order of their ids, so of two files of one path the last one stays, and

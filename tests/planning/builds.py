@@ -2,8 +2,9 @@
 the step ids of every platform, and a simulated Buildkite that plays their builds in process,
 over the fakes of ``fakes.py``.
 
-Every project is a repository with a step template and a ``pipeline.py`` of the
-runner's shape. Its template has, per platform, one step per step id, which writes
+Every project is a repository with a step template. Every other project of a graph has a
+``pipeline.py`` of the runner's shape beside it; the rest have none, and their template is
+their ``pipeline.yml``. A template has, per platform, one step per step id, which writes
 ``step_id``, downloads the same platform of each snapshot dependency without naming a
 step, and uploads. A step promotes what it uploaded, but one of a step id of ``CHECKED``,
 which a check step promotes that waits for it and names it in its promote block. A test
@@ -57,6 +58,7 @@ from lib.planning.buildkite import PipelineFacts
 from lib.planning.edge import Edge
 from lib.planning.last_step import last_step
 from lib.planning.pipeline import is_plugin_key
+from lib.planning.places import PIPELINE_PY, PIPELINE_YML
 from lib.planning.plan import decode_plan
 from lib.planning.plan_step import plan_step, plan_step_again
 from lib.planning.records import Record
@@ -71,6 +73,8 @@ SHAPED = (
     b"from qdb_pipeline import run\n\n\ndef generate_pipeline():\n    return None\n\n\n"
     b'if __name__ == "__main__":\n    run(generate_pipeline)\n'
 )
+# The template of a project that has a pipeline.py.
+TEMPLATE = ".buildkite/steps.yml"
 
 # ---------------------------------------------------------------------------
 # Graphs: project -> its snapshot dependencies
@@ -291,7 +295,7 @@ class Project:
     pins: dict = dataclasses.field(default_factory=dict)  # dependency -> literal ref
     latest: tuple = ()  # projects it takes as latest successful
     latest_step: list | None = None  # the steps those downloads name; None for every step
-    pipeline_py: bytes = SHAPED
+    pipeline_py: bytes | None = SHAPED  # None: it has none, and its template is its pipeline.yml
     extra: tuple = ()  # (dependency, variant, step) that every step downloads besides
     elsewhere: tuple = ()  # (step, ref): every step downloads its own platform of it at that ref
     packaged: tuple = ()  # platforms whose build folder a second step promotes again
@@ -387,12 +391,13 @@ class World:
     def __init__(self, directory, graph: dict, matrix: tuple, steps: tuple) -> None:
         self.directory = directory
         self.projects = {
-            p: Project(tuple(deps), tuple(matrix), tuple(steps)) for p, deps in graph.items()
+            p: Project(tuple(graph[p]), tuple(matrix), tuple(steps), pipeline_py=own)
+            for p, own in zip(sorted(graph), itertools.cycle((SHAPED, None)))
         }
         self.hosting = Hosting()
         self.git = FakeGit(self.hosting)
         self.store = MemoryStore()
-        self.facts = {p: PipelineFacts(url(p), True) for p in graph}
+        self.facts = {p: PipelineFacts(url(p), True, True) for p in graph}
         self.pipelines = FakePipelines(self.facts)
         self.agents = AgentState()
         self.broken: set[tuple[str, Folder]] = set()
@@ -441,7 +446,8 @@ class World:
         on no branch."""
         p = self.projects[name]
         text = yaml.safe_dump(self.template(name))
-        files = {".buildkite/steps.yml": text, ".buildkite/pipeline.py": p.pipeline_py}
+        own = {TEMPLATE: text, PIPELINE_PY: p.pipeline_py}
+        files = {PIPELINE_YML: text} if p.pipeline_py is None else own
         return self.hosting.commit(name, files, branch)
 
     def tag(self, name: str, tag: str) -> str:
@@ -560,7 +566,8 @@ class World:
         """The plan step or its second run: the command puts the generated pipeline in the
         checkout, the plugin decides, and what it uploads joins the build after this step."""
         path = self.directory / f"{build.project}-{build.number}-{kind}.yml"
-        text = self.hosting.trees[build.commit][".buildkite/steps.yml"].decode()
+        tree = self.hosting.trees[build.commit]
+        text = tree[TEMPLATE if PIPELINE_PY in tree else PIPELINE_YML].decode()
         path.write_text(generated(text, branch_ref(build.branch)))
         uploads = self.agents.uploads[build.id]
         before = len(uploads)

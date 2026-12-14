@@ -19,7 +19,7 @@ Artifacts are scoped by project, key, platform and step id: the key says what a 
 
 ## Usage
 
-A step that uploads or promotes names its step id at the top of its configuration, as `step`: what it makes for its platform, the same on every platform (`build`, `api`). A `pipeline.py` writes `step_id: <id>` in the step's template in place of its key, and the runner's `load_template` (qdb-cicd-tools) makes the key and writes this option; a pipeline written in YAML by hand writes `step` itself. A step that promotes what another step uploaded names that step id in its promote block instead (see [Promote what another step uploaded](#promote-what-another-step-uploaded)). A step id is lower-case letters, digits and `_`, and starts with a letter. A step that uploads or promotes without one fails before its command.
+A step that uploads or promotes names its step id at the top of its configuration, as `step`: what it makes for its platform, the same on every platform (`build`, `api`). A pipeline that the runner generates (qdb-cicd-tools) writes `step_id: <id>` in place of the step's key, in its `.buildkite/pipeline.yml` or in the step's template of its `pipeline.py`, and the runner makes the key and writes this option; a pipeline that Buildkite uploads as written writes `step` itself. A step that promotes what another step uploaded names that step id in its promote block instead (see [Promote what another step uploaded](#promote-what-another-step-uploaded)). A step id is lower-case letters, digits and `_`, and starts with a letter. A step that uploads or promotes without one fails before its command.
 
 ### Upload (build step)
 
@@ -251,17 +251,17 @@ steps:
 
 ### Top-level keys
 
-| Key          | Type    | Description                                                                                                                                                                                                                                                                           |
-| ------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `step`       | string  | The step id of a step that uploads or promotes. Required for those steps. See [Usage](#usage).                                                                                                                                                                                        |
-| `key`        | string  | Written by the plan step, never by a person: the key of the build. Without it, each job computes a key of its own build. See [The bucket](#the-bucket).                                                                                                                               |
-| `upload`     | object  | Upload configuration block.                                                                                                                                                                                                                                                           |
-| `download`   | object  | Download configuration block.                                                                                                                                                                                                                                                         |
-| `promote`    | object  | Makes an upload of its platform official, of this step's id or of the one its `step` names, and moves the branch's latest file.                                                                                                                                                       |
-| `debug`      | boolean | Enable bash `set -x` debug tracing in all hooks. Default: `false`.                                                                                                                                                                                                                    |
-| `plan`       | string  | Written by the runner (`qdb_pipeline.run`), never by a person: the plan step, the first step of a build of a `pipeline.py` that hands its pipeline to the runner, and the path at which its command puts the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies). |
-| `plan_again` | string  | Written by the plan step, never by a person: its second run, once the builds it started for dependencies have ended, and the path of the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies).                                                                     |
-| `last_step`  | boolean | Written by the runner (`qdb_pipeline.run`), never by a person: the last step of a build with a plan step, which runs after every other step and records which steps did not pass. See [Snapshot dependencies](#snapshot-dependencies).                                                |
+| Key          | Type    | Description                                                                                                                                                                                                                                                      |
+| ------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `step`       | string  | The step id of a step that uploads or promotes. Required for those steps. See [Usage](#usage).                                                                                                                                                                   |
+| `key`        | string  | Written by the plan step, never by a person: the key of the build. Without it, each job computes a key of its own build. See [The bucket](#the-bucket).                                                                                                          |
+| `upload`     | object  | Upload configuration block.                                                                                                                                                                                                                                      |
+| `download`   | object  | Download configuration block.                                                                                                                                                                                                                                    |
+| `promote`    | object  | Makes an upload of its platform official, of this step's id or of the one its `step` names, and moves the branch's latest file.                                                                                                                                  |
+| `debug`      | boolean | Enable bash `set -x` debug tracing in all hooks. Default: `false`.                                                                                                                                                                                               |
+| `plan`       | string  | Written by the runner (`qdb_pipeline.run`), never by a person: the plan step, the first step of a build whose pipeline the runner generates, and the path at which its command puts the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies). |
+| `plan_again` | string  | Written by the plan step, never by a person: its second run, once the builds it started for dependencies have ended, and the path of the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies).                                                |
+| `last_step`  | boolean | Written by the runner (`qdb_pipeline.run`), never by a person: the last step of a build with a plan step, which runs after every other step and records which steps did not pass. See [Snapshot dependencies](#snapshot-dependencies).                           |
 
 ### `upload` object keys
 
@@ -381,7 +381,7 @@ For each step a download takes, the job's log names the key, its commit and the 
 
 A build that downloads the artifacts of another pipeline gets them from a build of exactly the commits it planned, and every job of the build and of the builds it starts downloads them at the same keys. What is already built at those keys is not built again. A repository configures nothing beyond what its step templates say: which project each step downloads, and the step id of each step that uploads.
 
-A **project** is a Buildkite pipeline, named by its slug; a **platform** is what `variant` names. The **plan step** is the first step of a build whose `pipeline.py` hands its pipeline to the runner (`qdb_pipeline.run`, qdb-cicd-tools); the **last step** runs after every other step. The **root build** is one a person, a push or a schedule started; its plan step makes the **plan**: the commit and key of its project and, recursively, of every snapshot dependency. A build the plan step starts for a dependency reads that plan.
+A **project** is a Buildkite pipeline, named by its slug; a **platform** is what `variant` names. The **plan step** is the first step of a build whose pipeline the runner generates (`qdb_pipeline`, qdb-cicd-tools); the **last step** runs after every other step. The **root build** is one a person, a push or a schedule started; its plan step makes the **plan**: the commit and key of its project and, recursively, of every snapshot dependency. A build the plan step starts for a dependency reads that plan.
 
 ### Two kinds of dependency
 
@@ -431,7 +431,7 @@ A plan step that finds steps already made at its key also points its branch's la
 
 ### What the plan step requires of a repository
 
-- Its `.buildkite/pipeline.py` ends with the runner, and its configuration in Buildkite runs `.buildkite/pipeline.py | buildkite-agent pipeline upload`:
+- The runner generates its pipeline, in one of two ways. The repository writes its pipeline as `.buildkite/pipeline.yml` and has no `.buildkite/pipeline.py`, and its configuration in Buildkite runs `.buildkite/tools/pipeline.py | buildkite-agent pipeline upload` for such a commit. Or its `.buildkite/pipeline.py` ends with the runner, and its configuration in Buildkite runs `.buildkite/pipeline.py | buildkite-agent pipeline upload`:
 
   ```python
   from qdb_pipeline import run
@@ -440,11 +440,11 @@ A plan step that finds steps already made at its key also points its branch's la
       run(generate_pipeline)
   ```
 
-- Every template of a step that uploads writes `step_id: <id>` in place of its key.
-- Every download of another project that its pipeline generates is in a committed template, of the same kind. A snapshot download writes the build's own ref (`"{git_ref}"`) or a pin; a latest successful download names a `git_ref`.
+- Every step that uploads writes `step_id: <id>` in place of its key, in `pipeline.yml` or in its template.
+- Every download of another project that its pipeline generates is in `pipeline.yml` or in a committed template, of the same kind. A snapshot download writes no `git_ref`, the build's own ref (`"{git_ref}"` in a template) or a pin; a latest successful download names a `git_ref`.
 - One step promotes each step id of a platform.
 
-The plan step fails a build whose generated pipeline breaks one of these, before anything is built, and names the step and the reason. It also fails, and names the way out, when a dependency cannot be part of a snapshot: its repository lacks the ref, its `pipeline.py` does not end with the runner, or it holds a latest successful dependency.
+The plan step fails a build whose generated pipeline breaks one of these, before anything is built, and names the step and the reason. It also fails, and names the way out, when a dependency cannot be part of a snapshot: its repository lacks the ref, the runner does not generate its pipeline, or it holds a latest successful dependency.
 
 ### How a build runs
 

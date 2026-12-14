@@ -12,13 +12,17 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 from ..forms import branch_ref, is_commit, is_tag, name_of, tag_ref
-from .buildkite import PipelineFacts, PipelineNotFound
+from .buildkite import LIBRARY_GENERATOR, OWN_GENERATOR, PipelineFacts, PipelineNotFound
 from .lines import release_line
 from .plan import PlanError
 from .templates import Declaration, is_template_path, latest_dependencies, read_declaration
 
+# The two files that the pipeline of a commit may come from: its own pipeline.py, which hands
+# its pipeline to the runner when it contains RUNNER_SHAPE, and without one its pipeline.yml,
+# which the runner's library generates. The runner holds the same rule (REPOSITORY_FILE,
+# OWN_GENERATOR and SHAPE in its decision.py): change both together.
 PIPELINE_PY = ".buildkite/pipeline.py"
-# What a pipeline.py that hands its pipeline to the runner contains.
+PIPELINE_YML = ".buildkite/pipeline.yml"
 RUNNER_SHAPE = (b"qdb_pipeline", b"run(generate_pipeline)")
 LAST_RESORTS = ("master", "main")
 
@@ -200,13 +204,45 @@ def place_of(
     raise Refused(f"{project} cannot be planned: {repository} has none of {tried}. {dependent}")
 
 
+def kept_from_the_runner(
+    project: str, ref: str, facts: PipelineFacts, files: Mapping[str, bytes]
+) -> tuple[str, str] | None:
+    """What keeps the pipeline of a commit that holds ``files`` from the runner, as what
+    failed and how the project comes to meet it; None when the runner gets the pipeline. It
+    gets the pipeline of a commit from its pipeline.py, and of a commit without one from its
+    pipeline.yml, each when Buildkite's configuration runs the generator for it."""
+    configuration = f"Buildkite's configuration of {project}"
+    source = files.get(PIPELINE_PY)
+    if source is None:
+        failed = (
+            f"it has no {PIPELINE_PY}, and no {PIPELINE_YML} for which {configuration} runs "
+            f"{LIBRARY_GENERATOR}"
+        )
+        met = (
+            f"on {ref} {project} has {PIPELINE_YML}, and {configuration} runs "
+            f"{LIBRARY_GENERATOR} for a commit without {PIPELINE_PY}"
+        )
+        return None if facts.runs_pipeline_yml and PIPELINE_YML in files else (failed, met)
+    failed = (
+        f"its {PIPELINE_PY} does not hand its pipeline to the runner: it lacks qdb_pipeline or "
+        f"run(generate_pipeline), or {configuration} does not run {OWN_GENERATOR}"
+    )
+    met = (
+        f"on {ref} the {PIPELINE_PY} of {project} imports run from qdb_pipeline and ends with "
+        f'if __name__ == "__main__": run(generate_pipeline), and {configuration} runs '
+        f"{OWN_GENERATOR}"
+    )
+    shaped = all(s in source for s in RUNNER_SHAPE)
+    return None if facts.runs_pipeline_py and shaped else (failed, met)
+
+
 def snapshot_declaration(
     project: str, at: Place, dependent: Dependent, facts: PipelineFacts, ask: Ask
 ) -> Declaration:
     """The declaration of ``project`` at ``at``, when it can be part of a snapshot: Buildkite's
-    configuration runs pipeline.py (else its repository is not read), that file hands its
-    pipeline to the runner, and its templates take no latest successful build. The first
-    condition that fails raises ``Refused``."""
+    configuration runs a generator (else its repository is not read), the runner gets the
+    pipeline of the commit (``kept_from_the_runner``), and its templates take no latest
+    successful build. The first condition that fails raises ``Refused``."""
 
     def unmet(failed: str, met: str) -> Refused:
         """What ``failed``, and the two ways out: the project comes to meet the condition, as
@@ -218,22 +254,16 @@ def snapshot_declaration(
             f"of {project} in {dependent.path}."
         )
 
-    if not facts.runs_pipeline_py:
+    if not (facts.runs_pipeline_py or facts.runs_pipeline_yml):
         raise unmet(
-            f"Buildkite's configuration of {project} does not run {PIPELINE_PY} into a pipeline "
-            "upload",
-            f"Buildkite's configuration of {project} runs {PIPELINE_PY} | buildkite-agent "
-            "pipeline upload",
+            f"Buildkite's configuration of {project} runs no generator into a pipeline upload",
+            f"Buildkite's configuration of {project} runs {OWN_GENERATOR}, or "
+            f"{LIBRARY_GENERATOR} for a commit without {PIPELINE_PY}",
         )
     files = ask.files(at.repository, at.commit)
-    source = files.get(PIPELINE_PY)
-    if source is None or not all(s in source for s in RUNNER_SHAPE):
-        shape = "qdb_pipeline and run(generate_pipeline)"
-        raise unmet(
-            f"{PIPELINE_PY} {'is not there' if source is None else f'does not contain {shape}'}",
-            f"on {at.ref} the {PIPELINE_PY} of {project} imports run from qdb_pipeline and ends "
-            'with if __name__ == "__main__": run(generate_pipeline)',
-        )
+    kept = kept_from_the_runner(project, at.ref, facts, files)
+    if kept is not None:
+        raise unmet(*kept)
     declaration = read_declaration(files, project)
     latest = latest_dependencies(declaration)
     if latest:
