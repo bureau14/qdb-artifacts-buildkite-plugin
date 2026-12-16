@@ -287,8 +287,8 @@ def dispatch(job: Job, edge: Edge, own: OwnBuild, path: str) -> None:
     # 2. let another producer finish
     producer = claim_or_wait(edge, own.origin)
     if producer is not None:
-        # Each runner advertises its own last step's group. The waiter's marker confirms
-        # its runner understands helpers. The producer's identifies the group to join.
+        # Only runners that handle wait-only triggers may advertise a last step group.
+        # Check the waiter too: its checkout supplies the runner that starts the helper.
         for build in (job.build, producer):
             group = edge.agent.meta_data_get(WAIT_GROUP, build.id, default="")
             if group != f"snapshot/finish/{build.id}":
