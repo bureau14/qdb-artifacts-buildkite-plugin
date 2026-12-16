@@ -1,8 +1,8 @@
 """Connect the planning steps to the store, git, the agent and the Buildkite API.
 
-The root build stores ``snapshot-plan``. Each build that submits jobs records the steps
-that promote its folders in ``snapshot-promotes``. The last step reads ``snapshot-outcome``
-to tell whether the build submitted jobs, reused work or failed during planning.
+The root build stores ``snapshot-plan``. Before uploading jobs, the plan step lists the
+steps that promote folders in ``snapshot-promotes`` and sets ``snapshot-outcome`` to
+``built``. That tells the last step to check the listed promotions.
 The runner supplies the arrival time in ``snapshot-arrived`` and advertises the last step's
 queue in ``snapshot-wait-group``. The store keeps the producer claim across builds.
 """
