@@ -327,11 +327,11 @@ def test_planned_writers_require_a_fresh_build(grouped, retry):
     """Only retained writers in a pipeline with promotions lose manual retries."""
     # The same retry map reaches four jobs with different roles.
     #
-    # 1. Give the upload and its separate promotion a completed sibling and a reader.
+    # 1. Split upload from promotion so a check that protects only one writer fails.
     # 2. Compare both writers with the replacement and the untouched reader.
     # 3. Remove the promotion so the same upload no longer competes for a key.
 
-    # 1. give the upload and its separate promotion a completed sibling and a reader
+    # 1. split upload from promotion
     settings = RETRIES[retry]
     upload = loaded(build_step("app", "linux", [], promotes=False))
     promote = loaded(check_step("app", "linux", "build"))
