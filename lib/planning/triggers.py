@@ -116,6 +116,8 @@ def wait_pipeline(
             f"{job.project} build {producer.number} is still producing the snapshot"
         )
     # A new build gets a fresh queue time. Another job here could precede the producer.
+    # The runner at the waiter's commit checks the trigger and SNAPSHOT_WAIT_FOR before
+    # planning. It queues a single no-op in the producer's last step group instead.
     trigger = {
         "key": f"{WAIT_PREFIX}for-{producer.id}",
         "label": f"Wait for {job.project} build {producer.number}",
