@@ -154,11 +154,11 @@ def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
     """Return None only after winning production, or the build to wait for. Fail on uncertainty."""
     # Each new build has a distinct ID, so successive claims for a key have different bodies.
     #
-    # 1. Read the producer with the version that identifies this attempt.
+    # 1. Pair the producer's identity with the ETag of the same read.
     # 2. Leave a live producer in place regardless of how long it has run.
     # 3. Compete for that version alone so that two successors cannot both win.
 
-    # 1. read the producer
+    # 1. pair the producer's identity with the ETag
     observed = read_producer(edge, origin)
 
     # 2. leave a live producer in place
@@ -173,8 +173,8 @@ def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
     # 3. compete for that version
     if write_producer(edge, origin, etag=observed[1] if observed else None):
         return None
-    # We lost this attempt even if the winner has already finished. The continuation
-    # checks its results before trying a new claim, rather than looping on this agent.
+    # Even if the winner has finished, dispatch queues its helper rather than looping
+    # on this agent. When the helper ends, plan_again rechecks results at the pinned keys.
     return competing_build(read_producer(edge, origin), origin.build.id)
 
 
