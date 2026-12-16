@@ -1,15 +1,10 @@
 """Small objects of the store, behind one interface over a bucket and its client.
 
-A manifest, a latest file, ``key.json``, a failure record and the listing of
-one level of a prefix each take one request (a listing one per page). Files of
-a step travel through boto3's transfer manager instead, in ``upload`` and
-``download``.
+Each small object takes one request and a listing takes one per page. Files of a step
+travel through boto3's transfer manager in ``upload`` and ``download``.
 
-An object that is not there is not an error: ``get`` says so with None,
-because a missing manifest or latest file is an answer the callers act on. Nor
-is an object that is there already when ``create`` wants to write it: create
-says so with False. Every other error of the store is raised as boto3 raised
-it.
+Callers distinguish an absent object (None on read) and a competing write (False on a
+failed precondition) from errors that boto3 raises.
 """
 
 from __future__ import annotations
@@ -48,12 +43,14 @@ class Store:
     bucket: str
     prefix: str = ""
 
-    def get(self, key: str) -> bytes | None:
-        """The body of the object at key, or None when the bucket has none there."""
+    def get_version(self, key: str) -> tuple[bytes, str] | None:
+        """Read the body and its ETag together. Return None for an absent object."""
         try:
+            # A separate HEAD could return a successor's tag for the producer we just read.
             response = self.client.get_object(Bucket=self.bucket, Key=key)
-            return response["Body"].read()
+            return response["Body"].read(), response["ETag"]
         except ClientError as error:
+            # A denied request tells us nothing about whether the object exists.
             if error_code(error) in ABSENT:
                 return None
             raise
@@ -61,20 +58,20 @@ class Store:
     def put(self, key: str, body: bytes, content_type: str) -> None:
         self.client.put_object(Bucket=self.bucket, Key=key, Body=body, ContentType=content_type)
 
-    def create(self, key: str, body: bytes, content_type: str) -> bool:
-        """Put body at key only when the bucket holds no object there; whether this
-        call created it. The store decides (If-None-Match: *), so of two writers
-        the first wins and the second learns it, and nothing is overwritten."""
+    def put_if_version(self, key: str, body: bytes, content_type: str, *, etag: str | None) -> bool:
+        """Replace the observed version, or create an absent object when etag is None.
+        Return False if the condition failed. Propagate other store errors.
+        """
+        # S3 and R2 expect the quoted ETag as returned by GetObject.
+        condition = {"IfNoneMatch": "*"} if etag is None else {"IfMatch": etag}
         try:
             self.client.put_object(
-                Bucket=self.bucket,
-                Key=key,
-                Body=body,
-                ContentType=content_type,
-                IfNoneMatch="*",
+                Bucket=self.bucket, Key=key, Body=body, ContentType=content_type, **condition
             )
             return True
         except ClientError as error:
+            # A conflict (409) or concurrent deletion does not prove another writer
+            # stored the key or failure record we need.
             if error_code(error) in TAKEN:
                 return False
             raise

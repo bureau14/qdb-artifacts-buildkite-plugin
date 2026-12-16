@@ -61,7 +61,7 @@ def create_key_json(store, key: str, k: KeyJson) -> bool:
     """Create ``key.json`` of ``key`` unless it is there; whether this call did. Every writer
     of one key writes the same bytes."""
     where = layout.key_json(store.prefix, k.project, key)
-    return store.create(where, encode_key_json(k), "application/json")
+    return store.put_if_version(where, encode_key_json(k), "application/json", etag=None)
 
 
 @dataclass(frozen=True)
