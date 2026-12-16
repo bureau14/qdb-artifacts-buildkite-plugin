@@ -666,8 +666,8 @@ class World:
         return [decoded(Record, self.store.objects["/".join(p)]) for p in paths]
 
     def latest(self, project: str, ref: str, folder: Folder) -> str | None:
-        found = self.store.get(layout.latest_file("", project, ref, folder))
-        return None if found is None else found.decode()
+        found = self.store.get_version(layout.latest_file("", project, ref, folder))
+        return None if found is None else found[0].decode()
 
 
 # ---------------------------------------------------------------------------

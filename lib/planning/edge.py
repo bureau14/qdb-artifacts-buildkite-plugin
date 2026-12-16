@@ -126,8 +126,8 @@ def made_only(found: Mapping[Any, Manifest | None]) -> dict[Any, Manifest]:
 
 def stored_records(edge: Edge, project: str, key: str) -> list[Record]:
     listed = edge.store.list(layout.failure_records(edge.store.prefix, project, key))
-    found = (edge.store.get(item.key) for item in listed)
-    return [decoded(Record, b) for b in found if b is not None]
+    found = (edge.store.get_version(item.key) for item in listed)
+    return [decoded(Record, version[0]) for version in found if version is not None]
 
 
 def folders_at(edge: Edge, project: str, key: str) -> list[Folder]:
@@ -160,7 +160,7 @@ def held_of_tree(
 def create_record(edge: Edge, r: Record) -> None:
     """Write ``r`` once: a record already at its place is left as it is."""
     where = layout.failure_record(edge.store.prefix, r.project, r.key, r.build.id)
-    created = edge.store.create(where, encoded(r), "application/json")
+    created = edge.store.put_if_version(where, encoded(r), "application/json", etag=None)
     shown = f"s3://{edge.store.bucket}/{where}"
     edge.log(f"wrote the failure record {shown}" if created else f"{shown} exists; left as it is")
 
