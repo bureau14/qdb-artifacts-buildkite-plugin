@@ -173,9 +173,12 @@ the package's docstring and no code.
   If the same producer is still running and the request remains incomplete,
   the continuation fails rather than starting another helper.
 - A claim covers every platform of one project and key because even a request
-  for one folder can submit the whole matrix. Claiming after dependency
-  triggers lets each child compete for its own key. The winner reads the
-  manifests and failure records again to catch work completed during the race.
+  for one folder can submit the whole matrix. A parent claims its key only
+  when its inputs are ready. Otherwise the parent would hold its key while
+  its children compete for theirs. The plan step would also have to pass
+  the claim to its continuation.
+  The winner reads the manifests and failure records again to catch work
+  completed during the race.
 - `SNAPSHOT_NEEDS` names the folders that the dependent downloads, which the
   started build must make. A started build that finds all of them made at its
   key builds nothing. Otherwise it builds every step of its pipeline that is
