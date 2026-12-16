@@ -204,8 +204,8 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
     # The API can echo the token in an invalid response.
     #
     # 1. Give both readers the same credential source and intercept the HTTP requests.
-    # 2. Drive both a contested claim and a dependency lookup. Even an error must keep
-    #    the token out of logs, annotations, uploads and stored objects.
+    # 2. Drive both readers through a contested claim and a dependency lookup. Even an error
+    #    must keep the token out of logs, annotations, uploads and stored objects.
 
     # 1. give both readers a credential source
     received = []
@@ -243,7 +243,7 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
     }
     monkeypatch.setattr(buildkite.HTTP, "request", api(replies, received))
 
-    # 2. drive both a contested claim and a dependency lookup
+    # 2. drive both readers
     before = race.store.objects.copy()
     assert race.advance(child)
     claim = layout.producer("", "core", race.plan(parent).projects["core"].key)
