@@ -26,14 +26,14 @@ from .. import layout
 from ..codec import decoded, encoded
 from ..config import WRITE, env_or_ssm
 from ..errors import ArtifactsError
-from ..job import Job, checkout_commit
+from ..job import Build, Job, checkout_commit
 from ..key import create_key_json
 from ..layout import Folder
 from ..log import log
 from ..manifest import Manifest, is_made, read_manifest_at
 from ..objects import open_destination
 from .agent import RealAgent
-from .buildkite import PipelineFacts, fetch_pipeline
+from .buildkite import PipelineFacts, fetch_finished, fetch_pipeline
 from .git import RealGit
 from .plan import Plan, Planned, decode_plan, key_json_of, planned_project, tree_of
 from .records import Cause, Origin, Record, failure_in_plan
@@ -55,26 +55,28 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 
 @dataclass(frozen=True)
 class Edge:
-    """``store``: the destination's store, as a job opens it. ``agent``:
-    ``buildkite-agent``. ``checkout``: the build's own checkout. ``git``: other repositories.
-    ``pipelines(slug)``: Buildkite's facts of a pipeline. ``plugin_commit()``: the commit of
-    the plugin this step runs. ``clock``: epoch seconds. ``log``: one line to the job log."""
+    """Give each step access to its checkout, other repositories, the store and Buildkite.
+    The agent acts on builds. The API supplies pipeline settings and producer status.
+    ``plugin_commit`` identifies the plugin this step runs. The clock gives epoch seconds.
+    """
 
     store: Any
     agent: Any
     checkout: Any
     git: Any
     pipelines: Callable[[str], PipelineFacts]
+    producer_finished: Callable[[str, Build], bool]
     plugin_commit: Callable[[], str]
     clock: Callable[[], float]
     log: Callable[[str], None]
 
 
-def buildkite_pipelines(ssm: Any) -> Callable[[str], PipelineFacts]:
-    """Buildkite's facts of a pipeline slug. The organisation and the token
-    (``ARTIFACTS_BUILDKITE_TOKEN``, else its SSM parameter) are read at the first call, which
-    only the plan of a root build makes. The token goes to Buildkite's API only."""
+def buildkite_access(
+    ssm: Any,
+) -> tuple[Callable[[str], PipelineFacts], Callable[[str, Build], bool]]:
+    """Return two API readers that share a single credential lookup per step."""
 
+    # A dependency build can need producer status without ever asking about a pipeline.
     @functools.cache
     def credentials() -> tuple[str, str]:
         # A parameter written from a file ends with a newline.
@@ -85,19 +87,25 @@ def buildkite_pipelines(ssm: Any) -> Callable[[str], PipelineFacts]:
             )
         return os.environ["BUILDKITE_ORGANIZATION_SLUG"], token
 
-    return lambda slug: fetch_pipeline(slug, *credentials())
+    # Steps that make no API request need no token.
+    return (
+        lambda slug: fetch_pipeline(slug, *credentials()),
+        lambda project, build: fetch_finished(project, build, *credentials()),
+    )
 
 
 def real_edge() -> Edge:
     """The edge of a step on an agent."""
     at = open_destination(WRITE)
     git = RealGit(log=log)
+    pipelines, producer_finished = buildkite_access(at.ssm)
     return Edge(
         store=at.store,
         agent=RealAgent(),
         checkout=git,
         git=git,
-        pipelines=buildkite_pipelines(at.ssm),
+        pipelines=pipelines,
+        producer_finished=producer_finished,
         plugin_commit=lambda: checkout_commit(str(PLUGIN_ROOT)),
         clock=time.time,
         log=log,

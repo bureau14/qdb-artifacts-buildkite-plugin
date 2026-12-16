@@ -485,7 +485,7 @@ The page is drawn when the plan step runs and again at its second run, after the
 | `SNAPSHOT_NEEDS`        | the same                              | The platforms and step ids the dependent downloads.                                                 |
 | `SNAPSHOT_BRANCH_BUILD` | the plan step, on the jobs it uploads | `false`: the job writes no latest file of its branch.                                               |
 
-The plan step of a root build asks Buildkite's API (scope `read_pipelines`) for the repository and configuration of every pipeline of its plan, with the token in `ARTIFACTS_BUILDKITE_TOKEN`, else in the SSM parameter `/services/buildkite/credentials/artifacts/buildkite-api-token`.
+The plugin reads the Buildkite API token from `ARTIFACTS_BUILDKITE_TOKEN` or, if unset, from the SSM parameter `/services/buildkite/credentials/artifacts/buildkite-api-token`. The token needs `read_pipelines` for the root build to read each pipeline's repository and configuration. It also needs `read_builds` so that any build, including a dependency build, can check whether another build has finished producing a snapshot.
 
 ### When a build fails
 
