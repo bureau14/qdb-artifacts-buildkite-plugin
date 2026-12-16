@@ -2,9 +2,9 @@
 
     pre-command   fail a step that uploads or promotes without a step id, or whose upload block
                   names no files, before its command; download the step's download entries
-    post-command  the plan step, its second run and the last step run their own command and
-                  nothing else; any other step uploads, then promotes when its command passed
-                  and the upload was not empty
+    post-command  the plan step, its continuations and the last step run the planning code
+                  instead of uploading files. Other steps upload and then promote after a
+                  successful command and a nonempty upload
 
 An ArtifactsError ends the phase with "[artifacts] ERROR: <message>" and exit status 1.
 """
@@ -46,8 +46,8 @@ def pre_command(job: Job, o: Options) -> int:
 
 
 def run_plan_side(job: Job, o: Options) -> int:
-    """The command of the plan step, its second run or the last step. Imported here: the
-    planning side needs PyYAML, which only these steps install."""
+    """Run the plan step, a continuation or the last step."""
+    # Only these jobs install PyYAML, so other jobs must not import the planner.
     from .planning.edge import real_edge
     from .planning.last_step import last_step
     from .planning.plan_step import plan_step, plan_step_again
@@ -58,7 +58,7 @@ def run_plan_side(job: Job, o: Options) -> int:
     if o.plan:
         section(":camera_with_flash: Snapshot: the plan step")
         return plan_step(job, real_edge(), o.plan)
-    section(":camera_with_flash: Snapshot: the plan step's second run")
+    section(":camera_with_flash: Snapshot: resume the plan after dependencies or a producer wait")
     return plan_step_again(job, real_edge(), o.plan_again)
 
 

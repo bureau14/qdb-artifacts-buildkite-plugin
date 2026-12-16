@@ -1,13 +1,10 @@
-"""What the plan step and the last step read and change (``Edge``), and the reads and writes
-they share.
+"""Connect the planning steps to the store, git, the agent and the Buildkite API.
 
-The steps keep no state but meta-data of their own build:
-
-    snapshot-plan       the plan, on the root build
-    snapshot-outcome    reused, built or failed
-    snapshot-promotes   [[<platform>, <step id>, <Buildkite key of the step that promotes it>]]
-
-``snapshot-arrived``, the time a build began, is set by the runner in every build's first step.
+The root build stores ``snapshot-plan``. Each build that submits jobs records the steps
+that promote its folders in ``snapshot-promotes``. The last step reads ``snapshot-outcome``
+to tell whether the build submitted jobs, reused work or failed during planning.
+The runner supplies the arrival time in ``snapshot-arrived`` and advertises the last step's
+queue in ``snapshot-wait-group``. The store keeps the producer claim across builds.
 """
 
 from __future__ import annotations
@@ -21,6 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID
+
+from dacite import DaciteError
 
 from .. import layout
 from ..codec import decoded, encoded
@@ -110,6 +110,69 @@ def real_edge() -> Edge:
         clock=time.time,
         log=log,
     )
+
+
+# ---------------------------------------------------------------------------
+# The producer of a snapshot
+# ---------------------------------------------------------------------------
+
+
+def read_producer(edge: Edge, origin: Origin) -> tuple[bytes, str] | None:
+    where = layout.producer(edge.store.prefix, origin.project, origin.key)
+    return edge.store.get_version(where)
+
+
+def write_producer(edge: Edge, origin: Origin, *, etag: str | None) -> bool:
+    where = layout.producer(edge.store.prefix, origin.project, origin.key)
+    return edge.store.put_if_version(where, encoded(origin.build), "application/json", etag=etag)
+
+
+def competing_build(observed: tuple[bytes, str] | None, own_id: str) -> Build:
+    """Read a competitor's identity. Reject missing, malformed and repeated claims."""
+    # After a lost write the store must identify the winner before we can wait for it.
+    if observed is None:
+        raise ArtifactsError("snapshot producer disappeared after a conflicting write")
+    try:
+        producer = decoded(Build, observed[0])
+        canonical = str(UUID(producer.id))
+    except (DaciteError, ValueError, TypeError, AttributeError, RecursionError):
+        raise ArtifactsError("invalid snapshot producer record") from None
+    # The ID becomes part of a concurrency group. The number addresses the build in the API.
+    if canonical != producer.id or type(producer.number) is not int or producer.number <= 0:
+        raise ArtifactsError("invalid snapshot producer identity")
+    # Finding our own write after a lost response cannot prove we have yet to submit jobs.
+    if producer.id == own_id:
+        raise ArtifactsError(f"build {producer.number} already claimed this snapshot")
+    return producer
+
+
+def producer_to_wait_for(producer: Build, *, finished: bool) -> Build | None:
+    return None if finished else producer
+
+
+def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
+    """Return None only after winning production, or the build to wait for. Fail on uncertainty."""
+    # Each new build has a distinct ID, so successive claims for a key have different bodies.
+    #
+    # 1. Read the producer with the version that identifies this attempt.
+    # 2. Leave a live producer in place regardless of how long it has run.
+    # 3. Compete for that version alone so that two successors cannot both win.
+
+    # 1. read the producer
+    observed = read_producer(edge, origin)
+
+    # 2. leave a live producer in place
+    if observed is not None:
+        producer = competing_build(observed, origin.build.id)
+        finished = edge.producer_finished(origin.project, producer)
+        if waiting := producer_to_wait_for(producer, finished=finished):
+            return waiting
+
+    # 3. compete for that version
+    if write_producer(edge, origin, etag=observed[1] if observed else None):
+        return None
+    # The winner can differ from the build whose status we just checked.
+    return competing_build(read_producer(edge, origin), origin.build.id)
 
 
 # ---------------------------------------------------------------------------

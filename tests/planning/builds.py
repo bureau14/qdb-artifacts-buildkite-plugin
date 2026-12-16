@@ -12,10 +12,11 @@ project's own steps at other branches (``Project.elsewhere``). The project's
 generator does what the runner's ``load_template`` does: the key
 ``<step id>-<platform>``, and the plugin's ``step``.
 
-A build starts with the runner's plan step and last step. They run the library's own
-decisions over an ``Edge`` of the fakes: the plan step and its second run (``plan_step``,
-``plan_step_again``), and the last step (``last_step``). A trigger step starts the build it
-asks for, with its branch, commit and environment, and plays it to its end. A command step is
+An ordinary build starts with the runner's plan and last steps. A helper has only a no-op.
+``World.advance`` runs one ready job. A test can suspend a trigger between ``start_child``
+and ``finish_child`` to choose when other builds run. The test supplies the queue order.
+The plan step, its continuations and the last step use the plugin's own decisions over
+an ``Edge`` of the fakes. A command step is
 a simulated job of the plugin, through the library's own functions: it reads its options
 (``options.options_of``), finds the steps each download entry takes (``resolve.entry_steps``),
 compiles and captures its files when it uploads (``upload.capture_step``), and promotes
@@ -307,6 +308,8 @@ class Build:
     commit: str
     env: dict
     steps: list
+    started: int
+    pending: dict[str, Build] = dataclasses.field(default_factory=dict)
     outcomes: dict = dataclasses.field(default_factory=dict)
     outputs: list = dataclasses.field(default_factory=list)  # its log lines and errors
     children: list = dataclasses.field(default_factory=list)
@@ -464,7 +467,14 @@ class World:
         return self.play(self.start(project, branch, commit, env))
 
     def start(self, project: str, branch: str, commit: str | None, env: dict) -> Build:
+        """Start an ordinary build or a wait-only helper without running a step."""
         number, n = next(self.numbers[project]), next(self.ids)
+        owner = env.get("SNAPSHOT_WAIT_FOR")
+        # A helper has its own arrival time but queues behind another build's last step.
+        if owner:
+            steps = [{"key": "wait", "concurrency_group": f"snapshot/finish/{owner}"}]
+        else:
+            steps = [dict(PLAN_STEP), dict(LAST_STEP)]
         build = Build(
             project=project,
             number=number,
@@ -473,32 +483,54 @@ class World:
             branch=branch,
             commit=commit or self.hosting.checked_out(project, branch),
             env=dict(env),
-            steps=[dict(PLAN_STEP), dict(LAST_STEP)],
+            steps=steps,
+            started=int(self.clock()),
         )
-        self.agents.meta_data[build.id]["snapshot-arrived"] = str(int(self.clock()))
+        # Only a runner that queues a last step advertises a group for helpers.
+        if not owner:
+            meta = self.agents.meta_data[build.id]
+            meta["snapshot-arrived"] = str(build.started)
+            meta["snapshot-wait-group"] = f"snapshot/finish/{build.id}"
         self.builds.append(build)
         return build
 
+    def record_outcome(self, build: Build, step: dict, outcome: str) -> None:
+        build.outcomes[step["key"]] = self.agents.outcomes[build.id][step["key"]] = outcome
+
+    def advance(self, build: Build) -> bool:
+        step = self.next_step(build)
+        if step is None:
+            return False
+        outcome = "broken" if self.blocked(build, step) else self.run(build, step)
+        if step["key"] not in build.outcomes:
+            self.record_outcome(build, step, outcome)
+        return True
+
     def play(self, build: Build) -> Build:
-        while (step := self.next_step(build)) is not None:
-            outcome = "broken" if self.blocked(build, step) else self.run(build, step)
-            build.outcomes[step["key"]] = self.agents.outcomes[build.id][step["key"]] = outcome
+        while self.advance(build):
+            pass
+        assert not build.pending
         return build
 
     def next_step(self, build: Build) -> dict | None:
-        """The ready step furthest down the pipeline, whose dependencies ended; the last step
-        once every other step ended.
-
-        Buildkite may start ready steps in any order. The one furthest down first
-        is one of them, and it runs a step that waits for less than it should
-        before what it should have waited for.
-        """
+        """Choose the furthest ready step to expose missing dependencies. Return None when
+        the build has finished or must wait for a child. Reject dependency cycles."""
+        if build.canceled:
+            return None
         pending = [s for s in build.steps if s["key"] not in build.outcomes]
         others = [s for s in pending if s["key"] != LAST_STEP["key"]]
-        ready = [s for s in others if all(d in build.outcomes for d, _ in dependencies(s))]
-        if others and not ready:
+        # A suspended trigger still blocks its dependents and the last step.
+        for step in reversed(others):
+            if step["key"] in build.pending:
+                continue
+            if all(d in build.outcomes for d, _ in dependencies(step)):
+                return step
+        # An external completion can still make progress without a runnable job here.
+        if build.pending:
+            return None
+        if others:
             raise AssertionError(f"{build.project} {build.number}: steps wait forever: {others}")
-        return (ready[-1:] or pending or [None])[0]
+        return pending[0] if pending else None
 
     def blocked(self, build: Build, step: dict) -> bool:
         allowed = step.get("allow_dependency_failure")
@@ -543,7 +575,7 @@ class World:
             log=build.outputs.append,
         )
 
-    def job_of(self, build: Build) -> Job:
+    def job_of(self, build: Build, step_key: str = "") -> Job:
         """The job of a step of ``build``, whose command passed."""
         return Job(
             project=build.project,
@@ -551,6 +583,7 @@ class World:
             branch=build.branch,
             tag=None,
             build=build.info,
+            step_key=step_key,
             command="download",
             exit_status=0,
             root_build=build.env.get("SNAPSHOT_PLAN"),
@@ -576,7 +609,7 @@ class World:
         path.write_text(generated(text, branch_ref(build.branch)))
         uploads = self.agents.uploads[build.id]
         before = len(uploads)
-        decided = lambda: decide(self.job_of(build), self.edge(build), str(path))
+        decided = lambda: decide(self.job_of(build, step["key"]), self.edge(build), str(path))
         outcome = self.outcome(build, decided)
         docs = [yaml.safe_load(text) for text in uploads[before:]]
         added = [s for doc in docs for s in doc["steps"]]
@@ -590,14 +623,32 @@ class World:
         outcome = self.outcome(build, lambda: last_step(self.job_of(build), self.edge(build)))
         return outcome if "snapshot-outcome" in self.agents.meta_data[build.id] else "hard_failed"
 
-    def trigger(self, build: Build, step: dict) -> str:
+    def start_child(self, build: Build, step: dict) -> Build:
+        """Start the build that the uploaded trigger requests. Leave the trigger unfinished."""
         asked = step["build"]
         child = self.start(step["trigger"], asked["branch"], asked["commit"], asked.get("env", {}))
+        # Other ready steps may run while this trigger waits.
+        build.pending[step["key"]] = child
         build.children.append(child)
-        self.at_plan_step(child)
-        if self.play(child).state == "passed":
-            return "passed"
-        return "soft_failed" if step.get("soft_fail") else "hard_failed"
+        # A wait-only build has no plan step.
+        if "SNAPSHOT_WAIT_FOR" not in child.env:
+            self.at_plan_step(child)
+        return child
+
+    def finish_child(self, build: Build, step: dict) -> str:
+        """Complete a synchronous trigger once its child has stopped."""
+        child = build.pending[step["key"]]
+        assert not child.pending and self.next_step(child) is None
+        del build.pending[step["key"]]
+        # A soft failure lets the planner judge the child's results for itself.
+        failure = "soft_failed" if step.get("soft_fail") else "hard_failed"
+        outcome = "passed" if child.state == "passed" else failure
+        self.record_outcome(build, step, outcome)
+        return outcome
+
+    def trigger(self, build: Build, step: dict) -> str:
+        self.play(self.start_child(build, step))
+        return self.finish_child(build, step)
 
     def own_key(self, build: Build, options: Options) -> OwnKey:
         """The build's key: the plan step's; else, as a job computes it, a key of the build's
