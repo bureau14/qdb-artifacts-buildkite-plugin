@@ -310,9 +310,12 @@ class Build:
     outcomes: dict = dataclasses.field(default_factory=dict)
     outputs: list = dataclasses.field(default_factory=list)  # its log lines and errors
     children: list = dataclasses.field(default_factory=list)
+    canceled: bool = False
 
     @property
     def state(self) -> str:
+        if self.canceled:
+            return "canceled"
         failed = {"hard_failed", "broken"} & set(self.outcomes.values())
         return "failed" if failed else "passed"
 
@@ -519,6 +522,14 @@ class World:
         """Git in a checkout of ``commit``, whose questions join the world's (``git.asked``)."""
         return dataclasses.replace(self.git, head=commit)
 
+    def producer_finished(self, project: str, producer: job.Build) -> bool:
+        """Report completion for a known producer or fail on an unknown build."""
+        for b in self.builds_of(project):
+            if b.id == producer.id and b.number == producer.number:
+                # A build with no failed jobs may still have jobs left to run.
+                return b.canceled or LAST_STEP["key"] in b.outcomes
+        raise ArtifactsError(f"unknown producer {project} build {producer.number}")
+
     def edge(self, build: Build) -> Edge:
         return Edge(
             store=self.store,
@@ -526,6 +537,7 @@ class World:
             checkout=FakeCheckout(self.hosting, build.commit),
             git=self.git_at(build.commit),
             pipelines=self.pipelines,
+            producer_finished=self.producer_finished,
             plugin_commit=lambda: PLUGIN_COMMIT,
             clock=self.clock,
             log=build.outputs.append,
