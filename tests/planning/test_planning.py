@@ -324,7 +324,14 @@ RETRIES = {
 @pytest.mark.parametrize("retry", sorted(RETRIES))
 @pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
 def test_planned_writers_require_a_fresh_build(grouped, retry):
-    """Check retry settings for separate writers, completed work and unrelated jobs."""
+    """Only retained writers in a pipeline with promotions lose manual retries."""
+    # The same retry map reaches four jobs with different roles.
+    #
+    # 1. Give the upload and its separate promotion a completed sibling and a reader.
+    # 2. Compare both writers with the replacement and the untouched reader.
+    # 3. Remove the promotion so the same upload no longer competes for a key.
+
+    # 1. give the upload and its separate promotion a completed sibling and a reader
     settings = RETRIES[retry]
     upload = loaded(build_step("app", "linux", [], promotes=False))
     promote = loaded(check_step("app", "linux", "build"))
@@ -339,12 +346,16 @@ def test_planned_writers_require_a_fresh_build(grouped, retry):
     promoted = Promoted("2026-01-01T00:00:00.000Z", "master", build)
     made = {Folder("macos", "build"): Manifest((), Uploaded("master", build), promoted)}
     rewrite = Rewrite("app", KEY, PLUGIN_COMMIT, {}, {}, made)
+
+    # 2. compare both writers
     out = leaf_steps(planned(doc, steps_of(doc), rewrite))
     for writer in out[:2]:
         assert writer["retry"] == {**settings.get("retry", {}), "manual": False}
     # The completion runs no plugin and has none of the writer's retry settings.
     assert "plugins" not in out[2] and "retry" not in out[2]
     assert out[3].get("retry") == settings.get("retry")
+
+    # 3. remove the promotion
     only_upload = {"steps": steps[:1]}
     kept = planned(only_upload, steps_of(only_upload), rewrite)
     assert kept["steps"][0].get("retry") == settings.get("retry")
