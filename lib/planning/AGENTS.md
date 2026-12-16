@@ -48,8 +48,8 @@ the package's docstring and no code.
   reads it without resolving refs or latest downloads again. A dependency
   validates its checkout and templates against its place in that plan.
 - A build that queues a helper sets neither `snapshot-promotes` nor
-  `snapshot-outcome` just for waiting. The last step records failures only
-  for a build that submitted jobs. The plan page uses `snapshot-plan.svg`.
+  `snapshot-outcome` just for waiting. The last step checks promotions only
+  when the outcome is `built`. The plan page uses `snapshot-plan.svg`.
 - `producer.json` survives the producer. Do not delete or expire it separately
   from its key. Only a successful conditional write in this invocation allows
   a build to submit a pipeline with promotions. A timeout, a lost response
