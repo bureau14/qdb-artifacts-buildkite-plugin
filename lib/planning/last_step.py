@@ -1,8 +1,9 @@
 """The last step of a build with a plan step: record what failed.
 
-The plan step sets ``built`` before uploading jobs. If it stops between the two, a
-promotion can have an empty outcome. The last step records unfinished promotions too,
-but only a hard failure can stop another plan from trying the same folder.
+The plan step sets ``built`` before uploading jobs. If it stops between the two, a listed
+promotion may never have run. An empty outcome means the agent reported no result for
+that step. The last step records it as unfinished, not as a hard failure that another
+plan could share.
 """
 
 from __future__ import annotations
