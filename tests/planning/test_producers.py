@@ -1,7 +1,15 @@
 """Interleave builds at job boundaries. The tests choose when the queue releases a helper."""
 
 import pytest
-from builds import PLUGIN_COMMIT, artifacts_options, folders
+import yaml
+from builds import PLUGIN_COMMIT, SHAPED, artifacts_options, build_step, folders
+
+from lib import ArtifactsError, layout
+from lib.codec import decoded, encoded
+from lib.job import Build
+from lib.layout import Folder
+from lib.planning.plan_step import plan_step
+from lib.planning.records import SHARED_AFTER
 
 
 def writers(builds):
@@ -89,3 +97,261 @@ def test_overlapping_requests_share_one_producer(worlds, shape, order):
     assert writers(world.builds_of("core")) == expected
     compiled = [c.folder for c in world.compiled if c.build.project == "core"]
     assert sorted(compiled) == sorted(folders(matrix, steps))
+
+
+def test_upload_only_roots_do_not_compete(worlds, shape):
+    """Check that an unpromoted capture cannot fulfill another request."""
+    matrix, steps = shape
+    world = worlds({"core": ()}, *shape)
+    # Omit the separate check too, so none of the uploads can become reusable.
+    uploads = [build_step("core", v, [], step=s, promotes=False) for v in matrix for s in steps]
+    files = {
+        ".buildkite/steps.yml": yaml.safe_dump({"steps": uploads}),
+        ".buildkite/pipeline.py": SHAPED,
+    }
+    commit = world.hosting.commit("core", files)
+    roots = [world.start("core", "master", commit, {}) for _ in range(2)]
+    # Neither request has executed a writer when the other submits its matrix.
+    for b in roots:
+        assert world.advance(b)
+        assert len(writers([b])) == len(uploads)
+        assert not any("trigger" in step for step in b.steps)
+    key = world.plan(roots[0]).projects["core"].key
+    assert layout.producer("", "core", key) not in world.store.objects
+
+
+@pytest.mark.parametrize("side", ["producer", "waiter"])
+@pytest.mark.parametrize("marker", ["missing", "wrong"])
+def test_an_incompatible_runner_cannot_start_a_helper(worlds, side, marker):
+    world = worlds({"core": ()})
+    producer, waiter = (world.start("core", "master", None, {}) for _ in range(2))
+    assert world.advance(producer)
+    build = producer if side == "producer" else waiter
+    meta = world.agents.meta_data[build.id]
+    if marker == "missing":
+        del meta["snapshot-wait-group"]
+    else:
+        meta["snapshot-wait-group"] = "snapshot/finish/another"
+    assert world.play(waiter).state == "failed"
+    assert not world.agents.uploads[waiter.id]
+    assert not world.records()
+
+
+@pytest.mark.parametrize("invalid", ["json", "uuid", "zero", "boolean"])
+def test_an_invalid_claim_cannot_authorize_production(worlds, invalid):
+    world = worlds({"core": ()})
+    producer = world.start("core", "master", None, {})
+    assert world.advance(producer)
+    claim = layout.producer("", "core", world.plan(producer).projects["core"].key)
+    corrupt = {
+        "json": b"{",
+        "uuid": encoded(Build("wrong", producer.number, producer.url)),
+        "zero": encoded(Build(producer.id, 0, producer.url)),
+        "boolean": encoded(Build(producer.id, True, producer.url)),
+    }
+    world.store.put(claim, corrupt[invalid], "application/json")
+    checked = []
+    world.producer_finished = lambda project, build: checked.append(build)
+    other = world.build("core")
+    assert other.state == "failed" and not checked
+    assert not world.agents.uploads[other.id] and not world.records()
+    assert world.store.objects[claim] == corrupt[invalid]
+
+
+@pytest.mark.parametrize("early", ["passed", "failed"])
+def test_an_early_helper_exit_does_not_release_a_live_producer(worlds, early):
+    """Reject a second wait for the same producer even if the helper passed."""
+    # The producer remains live throughout this schedule.
+    #
+    # 1. Suspend another build behind the producer.
+    # 2. End the helper early and check that the continuation stops without submitting jobs.
+
+    # 1. suspend another build
+    world = worlds({"core": ()})
+    producer, waiter = (world.start("core", "master", None, {}) for _ in range(2))
+    assert world.advance(producer) and world.advance(waiter)
+    trigger, helper = start_wait(world, waiter, producer)
+
+    # 2. end the helper early
+    if early == "failed":
+        world.record_outcome(helper, helper.steps[0], "hard_failed")
+    else:
+        world.play(helper)
+    world.finish_child(waiter, trigger)
+    assert world.play(waiter).state == "failed"
+    assert len(world.agents.uploads[waiter.id]) == 1
+    assert waiter.children == [helper] and not writers([waiter])
+    assert not world.records()
+
+
+@pytest.mark.parametrize("stop", ["lost-reply", "canceled", "partial", "hard-failure", "finished"])
+def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
+    """Interrupt production and race two successors against the same stored version."""
+    # A job can stop before submission, after some promotions or after a hard failure.
+    #
+    # 1. Pause a producer and two waiting builds before the first promotion.
+    # 2. Stop the producer and interleave the two status checks to force a stale write.
+    # 3. Check the original failure or the single successor's work and a fresh request.
+
+    # 1. pause a producer
+    matrix, steps = shape
+    world = worlds({"core": ()}, *shape)
+    producer, first, second = (world.start("core", "master", None, {}) for _ in range(3))
+    if stop == "lost-reply":
+        put = world.store.put_if_version
+
+        def lose_reply(key, body, content_type, *, etag):
+            won = put(key, body, content_type, etag=etag)
+            if won and body == encoded(producer.info):
+                raise ArtifactsError("lost conditional write response")
+            return won
+
+        world.store.put_if_version = lose_reply
+        assert world.advance(producer)
+        world.store.put_if_version = put
+        # An automatic replay cannot turn the build's own record into a successful write.
+        assert world.plan_step_run(producer, producer.steps[0], "plan", plan_step) == "hard_failed"
+        assert not writers([producer])
+    else:
+        assert world.advance(producer)
+    key = world.plan(producer).projects["core"].key
+    claim = layout.producer("", "core", key)
+    assert world.store.objects[claim] == encoded(producer.info)
+    waits = []
+    for b in (first, second):
+        assert world.advance(b)
+        waits.append((b, *start_wait(world, b, producer)))
+
+    # 2. stop the producer
+    all_folders = folders(matrix, steps)
+    if stop == "partial":
+        while not any(world.made("core", key, f) for f in all_folders):
+            assert world.advance(producer)
+    if stop == "hard-failure":
+        world.now += SHARED_AFTER + 1
+        world.broken.add(("core", Folder(matrix[0], steps[0])))
+        world.play(producer)
+        world.broken.clear()
+    elif stop != "finished":
+        producer.canceled = True
+    for b, trigger, helper in waits:
+        world.play(helper)
+        world.finish_child(b, trigger)
+    done = {f for f in all_folders if world.made("core", key, f)}
+    finished = world.producer_finished
+
+    def after_read(project, owner):
+        world.producer_finished = finished
+        # The first build has already read the old manifests and producer tag.
+        if stop == "finished":
+            world.play(producer)
+        else:
+            assert world.advance(second)
+        return finished(project, owner)
+
+    world.producer_finished = after_read
+    assert world.advance(first)
+    world.producer_finished = finished
+
+    # 3. check the original failure or the single successor
+    if stop == "hard-failure":
+        assert world.play(first).state == world.play(second).state == "failed"
+        assert [r.shared_with for r in world.records() if r.shared_with] == [producer.info] * 2
+        assert not writers([first, second])
+    elif stop == "finished" or done == all_folders:
+        assert world.play(first).state == world.play(second).state == "passed"
+        assert not writers([first, second])
+    else:
+        assert decoded(Build, world.store.objects[claim]) == second.info
+        assert not writers([first])
+        trigger, helper = start_wait(world, first, second)
+        world.play(second)
+        world.play(helper)
+        world.finish_child(first, trigger)
+        assert world.play(first).state == "passed"
+        compiled = [c.folder for c in world.compiled if c.build is second]
+        assert sorted(compiled) == sorted(all_folders - done)
+    fresh = world.build("core")
+    assert fresh.state == "passed"
+    assert bool(writers([fresh])) == (stop == "hard-failure")
+    assert all(world.made("core", key, f) for f in all_folders)
+
+
+@pytest.mark.parametrize("choice", ["override", "rebuild"])
+def test_same_commit_different_keys_progress_independently(worlds, shape, choice):
+    """Submit two matrices at one commit and fail only the first."""
+    # Both builds reach a continuation after building different inputs.
+    #
+    # 1. Choose distinct dependency keys at the same project commit.
+    # 2. Submit the second matrix before the first producer runs a job.
+    # 3. Check that each build consumed its own inputs and only one recorded a failure.
+
+    # 1. choose distinct dependency keys
+    world = worlds({"app": ("core",), "core": ()}, *shape)
+    world.commit("core", "other")
+    env = {"SNAPSHOT_REFS": "core=other"} if choice == "override" else {"SNAPSHOT_REBUILD": "all"}
+    first = world.start("app", "master", None, {})
+    second = world.start("app", "master", first.commit, env)
+
+    # 2. submit the second matrix
+    for b in (first, second):
+        assert world.advance(b)
+        assert world.next_step(b)["trigger"] == "core"
+        assert world.advance(b)
+        assert world.next_step(b)["retry"]["manual"] is False
+        assert world.advance(b) and writers([b])
+        claim = layout.producer("", "app", world.plan(b).projects["app"].key)
+        assert world.store.objects[claim] == encoded(b.info)
+    assert not [c for c in world.compiled if c.build.project == "app"]
+    matrix, steps = shape
+    world.broken.add(("app", Folder(matrix[0], steps[0])))
+    assert world.play(first).state == "failed"
+    world.broken.clear()
+    assert world.play(second).state == "passed"
+
+    # 3. check inputs and failures
+    assert world.plan(first).projects["core"].key != world.plan(second).projects["core"].key
+    for b in (first, second):
+        assert {d.made_by for d in world.downloads if d.build is b} == {b.children[0].id}
+    assert [r.build for r in world.records()] == [first.info]
+
+
+def test_a_root_resumes_its_pinned_plan_after_waiting_for_a_child(worlds, shape):
+    """Race two continuations and move the waiting root's branch before it resumes."""
+    # The dependent and the independent root start with identical inputs.
+    #
+    # 1. Start both dependency triggers before any folder is made.
+    # 2. Let the child win, then move the branch while the root waits.
+    # 3. Verify reuse without republishing latest files for an obsolete commit.
+
+    # 1. start both dependency triggers
+    world = worlds({"top": ("app",), "app": ("core",), "core": ()}, *shape)
+    parent, trigger, child = start_request(world, "top")
+    root = world.start("app", "master", None, {})
+    assert world.advance(child) and world.advance(root)
+    pinned = world.plan(root)
+    for b in (child, root):
+        assert world.next_step(b)["trigger"] == "core"
+        assert world.advance(b)
+
+    # 2. let the child win
+    assert world.advance(child) and writers([child])
+    assert world.advance(root)
+    waiting, helper = start_wait(world, root, child)
+    world.play(child)
+    world.commit("app")
+    world.commit("core")
+    newer = world.build("app")
+    assert newer.state == "passed"
+    world.play(helper)
+    world.finish_child(root, waiting)
+
+    # 3. verify reuse
+    assert world.play(root).state == "passed" and not writers([root])
+    assert world.plan(root) == pinned
+    assert world.finish_child(parent, trigger) == "passed"
+    assert world.play(parent).state == "passed"
+    assert {d.made_by for d in world.downloads if d.build is parent} == {child.id}
+    latest = world.plan(newer).projects["app"].key
+    for folder in folders(*shape):
+        assert world.latest("app", "refs/heads/master", folder) == latest

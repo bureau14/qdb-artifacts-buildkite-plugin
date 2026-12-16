@@ -19,7 +19,7 @@ from builds import GRAPHS
 from fakes import url
 from world import TOKEN
 
-from lib import ArtifactsError, retry
+from lib import layout, retry
 from lib.extract import extract_local_archive
 from lib.planning import buildkite
 from lib.planning.edge import buildkite_access
@@ -215,8 +215,13 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
         monkeypatch.delenv("ARTIFACTS_BUILDKITE_TOKEN", raising=False)
     monkeypatch.setattr(retry, "BACKOFF_BASE", 0)
     world = worlds(GRAPHS["diamond"])
-    world.pipelines, world.producer_finished = buildkite_access(TokenParameter())
-    producer = world.start("core", "master", None, {})
+    race = worlds({"app": ("core",), "core": ()})
+    producer = race.start("core", "master", None, {})
+    parent = race.start("app", "master", None, {})
+    assert race.advance(producer) and race.advance(parent)
+    child = race.start_child(parent, race.next_step(parent))
+    # The dependency has a plan already. Its first authenticated request is for the producer.
+    world.pipelines, race.producer_finished = buildkite_access(TokenParameter())
     terminal = {
         "pipeline": {"slug": "core"},
         "number": producer.number,
@@ -238,27 +243,32 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
     monkeypatch.setattr(buildkite.HTTP, "request", api(replies, received))
 
     # 2. check the producer decision and pipeline lookup
+    before = race.store.objects.copy()
+    assert race.advance(child)
+    claim = layout.producer("", "core", race.plan(parent).projects["core"].key)
     if expected is None:
-        with pytest.raises(ArtifactsError) as error:
-            world.producer_finished("core", producer.info)
-        assert TOKEN not in str(error.value)
+        assert race.play(child).state == "failed"
+        assert not race.agents.uploads[child.id]
+        assert race.store.objects == before
+    elif expected:
+        assert json.loads(race.store.objects[claim])["id"] == child.id
+        assert race.agents.meta_data[child.id]["snapshot-outcome"] == "built"
     else:
-        assert world.producer_finished("core", producer.info) is expected
+        assert race.next_step(child)["build"]["env"] == {"SNAPSHOT_WAIT_FOR": producer.id}
+        assert race.store.objects == before
+    assert not race.records()
     root_build = world.build("app")
     assert root_build.state == ("passed" if statuses[-1] == 200 else "failed")
     assert received.count("core") == received.count(path) == len(statuses)
     printed = capsys.readouterr()
-    kept = (
-        world.agents.meta_data,
-        world.agents.annotations,
-        world.agents.uploads,
-        world.agents.artifacts,
-    )
-    shown = [
-        printed.out,
-        printed.err,
-        *(line for b in world.builds for line in b.outputs),
-        *map(json.dumps, kept),
-    ]
-    assert [text for text in shown if TOKEN in text] == []
-    assert [key for key, body in world.store.objects.items() if TOKEN.encode() in body] == []
+    for simulation in (world, race):
+        agent = simulation.agents
+        kept = (agent.meta_data, agent.annotations, agent.uploads, agent.artifacts)
+        shown = [
+            printed.out,
+            printed.err,
+            *(line for b in simulation.builds for line in b.outputs),
+            *map(json.dumps, kept),
+        ]
+        assert [text for text in shown if TOKEN in text] == []
+        assert all(TOKEN.encode() not in body for body in simulation.store.objects.values())
