@@ -60,8 +60,8 @@ def is_made(m: Manifest | None) -> bool:
 
 def read_manifest_at(store, step_folder: str) -> Manifest | None:
     """The manifest of a step's folder; None when no upload wrote one."""
-    body = store.get(layout.manifest(step_folder))
-    return None if body is None else decoded(Manifest, body)
+    found = store.get_version(layout.manifest(step_folder))
+    return None if found is None else decoded(Manifest, found[0])
 
 
 def write_manifest(store, step_folder: str, m: Manifest) -> None:

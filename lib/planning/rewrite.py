@@ -170,15 +170,28 @@ def with_steps(listed: Sequence[Any], steps: Sequence[Step], f: Callable[[Step],
     return mapped(listed)
 
 
+def without_manual_retry(step: Mapping[str, Any]) -> dict:
+    """Prevent manual replay of a writer after another build takes over its key."""
+    # A command step can omit retry or give a map of manual and automatic rules.
+    # Copy it so other steps that inherit the same map keep their own retry policy.
+    retry = {**step.get("retry", {}), "manual": False}
+    return {**step, "retry": retry}
+
+
 def planned(doc: Any, steps: Sequence[Step], r: Rewrite) -> Any:
-    """The document to upload for the generated pipeline ``doc``, whose steps are ``steps``.
-    ``doc`` keeps the rule and promotes no folder at two places."""
+    """Return a new pipeline with pinned downloads, replacements and protected writers."""
     gone = replaced(steps, r.made)
     plugin = plugin_key(r.plugin_commit)
+    has_promotions = bool(promotions(steps))
 
     def rewritten(s: Step) -> Any:
+        """Replace completed work or pin the step and restrict retries if it writes."""
         if s.position in gone:
             return replacement(s, r.own, r.made)
-        return with_configurations(s.raw, lambda c: planned_configuration(c, r), plugin)
+        step = with_configurations(s.raw, lambda c: planned_configuration(c, r), plugin)
+        # An upload and the check that promotes it can be separate jobs. Both write.
+        if has_promotions and made_folders(s):
+            return without_manual_retry(step)
+        return step
 
     return {**doc, "steps": with_steps(doc["steps"], steps, rewritten)}

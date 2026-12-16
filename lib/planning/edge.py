@@ -1,13 +1,10 @@
-"""What the plan step and the last step read and change (``Edge``), and the reads and writes
-they share.
+"""Connect the planning steps to the store, git, the agent and the Buildkite API.
 
-The steps keep no state but meta-data of their own build:
-
-    snapshot-plan       the plan, on the root build
-    snapshot-outcome    reused, built or failed
-    snapshot-promotes   [[<platform>, <step id>, <Buildkite key of the step that promotes it>]]
-
-``snapshot-arrived``, the time a build began, is set by the runner in every build's first step.
+The root build stores ``snapshot-plan``. Before uploading jobs, the plan step lists the
+steps that promote folders in ``snapshot-promotes`` and sets ``snapshot-outcome`` to
+``built``. That tells the last step to check the listed promotions.
+The runner supplies the arrival time in ``snapshot-arrived`` and advertises the last step's
+queue in ``snapshot-wait-group``. The store keeps the producer claim across builds.
 """
 
 from __future__ import annotations
@@ -21,19 +18,22 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import UUID
+
+from dacite import DaciteError
 
 from .. import layout
 from ..codec import decoded, encoded
 from ..config import WRITE, env_or_ssm
 from ..errors import ArtifactsError
-from ..job import Job, checkout_commit
+from ..job import Build, Job, checkout_commit
 from ..key import create_key_json
 from ..layout import Folder
 from ..log import log
 from ..manifest import Manifest, is_made, read_manifest_at
 from ..objects import open_destination
 from .agent import RealAgent
-from .buildkite import PipelineFacts, fetch_pipeline
+from .buildkite import PipelineFacts, fetch_finished, fetch_pipeline
 from .git import RealGit
 from .plan import Plan, Planned, decode_plan, key_json_of, planned_project, tree_of
 from .records import Cause, Origin, Record, failure_in_plan
@@ -55,26 +55,28 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 
 @dataclass(frozen=True)
 class Edge:
-    """``store``: the destination's store, as a job opens it. ``agent``:
-    ``buildkite-agent``. ``checkout``: the build's own checkout. ``git``: other repositories.
-    ``pipelines(slug)``: Buildkite's facts of a pipeline. ``plugin_commit()``: the commit of
-    the plugin this step runs. ``clock``: epoch seconds. ``log``: one line to the job log."""
+    """Give each step access to its checkout, other repositories, the store and Buildkite.
+    The agent acts on builds. The API supplies pipeline settings and producer status.
+    ``plugin_commit`` identifies the plugin this step runs. The clock gives epoch seconds.
+    """
 
     store: Any
     agent: Any
     checkout: Any
     git: Any
     pipelines: Callable[[str], PipelineFacts]
+    producer_finished: Callable[[str, Build], bool]
     plugin_commit: Callable[[], str]
     clock: Callable[[], float]
     log: Callable[[str], None]
 
 
-def buildkite_pipelines(ssm: Any) -> Callable[[str], PipelineFacts]:
-    """Buildkite's facts of a pipeline slug. The organisation and the token
-    (``ARTIFACTS_BUILDKITE_TOKEN``, else its SSM parameter) are read at the first call, which
-    only the plan of a root build makes. The token goes to Buildkite's API only."""
+def buildkite_access(
+    ssm: Any,
+) -> tuple[Callable[[str], PipelineFacts], Callable[[str, Build], bool]]:
+    """Return two API readers that share a single credential lookup per step."""
 
+    # A dependency build can need producer status without ever asking about a pipeline.
     @functools.cache
     def credentials() -> tuple[str, str]:
         # A parameter written from a file ends with a newline.
@@ -85,23 +87,95 @@ def buildkite_pipelines(ssm: Any) -> Callable[[str], PipelineFacts]:
             )
         return os.environ["BUILDKITE_ORGANIZATION_SLUG"], token
 
-    return lambda slug: fetch_pipeline(slug, *credentials())
+    # Steps that make no API request need no token.
+    return (
+        lambda slug: fetch_pipeline(slug, *credentials()),
+        lambda project, build: fetch_finished(project, build, *credentials()),
+    )
 
 
 def real_edge() -> Edge:
     """The edge of a step on an agent."""
     at = open_destination(WRITE)
     git = RealGit(log=log)
+    pipelines, producer_finished = buildkite_access(at.ssm)
     return Edge(
         store=at.store,
         agent=RealAgent(),
         checkout=git,
         git=git,
-        pipelines=buildkite_pipelines(at.ssm),
+        pipelines=pipelines,
+        producer_finished=producer_finished,
         plugin_commit=lambda: checkout_commit(str(PLUGIN_ROOT)),
         clock=time.time,
         log=log,
     )
+
+
+# ---------------------------------------------------------------------------
+# The producer of a snapshot
+# ---------------------------------------------------------------------------
+
+
+def read_producer(edge: Edge, origin: Origin) -> tuple[bytes, str] | None:
+    where = layout.producer(edge.store.prefix, origin.project, origin.key)
+    return edge.store.get_version(where)
+
+
+def write_producer(edge: Edge, origin: Origin, *, etag: str | None) -> bool:
+    where = layout.producer(edge.store.prefix, origin.project, origin.key)
+    return edge.store.put_if_version(where, encoded(origin.build), "application/json", etag=etag)
+
+
+def competing_build(observed: tuple[bytes, str] | None, own_id: str) -> Build:
+    """Read a competitor's identity. Reject missing, malformed and repeated claims."""
+    # After a lost write the store must identify the winner before we can wait for it.
+    if observed is None:
+        raise ArtifactsError("snapshot producer disappeared after a conflicting write")
+    try:
+        producer = decoded(Build, observed[0])
+        canonical = str(UUID(producer.id))
+    except (DaciteError, ValueError, TypeError, AttributeError, RecursionError):
+        raise ArtifactsError("invalid snapshot producer record") from None
+    # The ID becomes part of a concurrency group. The number addresses the build in the API.
+    if canonical != producer.id or type(producer.number) is not int or producer.number <= 0:
+        raise ArtifactsError("invalid snapshot producer identity")
+    # Finding our own write after a lost response cannot prove we have yet to submit jobs.
+    if producer.id == own_id:
+        raise ArtifactsError(f"build {producer.number} already claimed this snapshot")
+    return producer
+
+
+def producer_to_wait_for(producer: Build, *, finished: bool) -> Build | None:
+    return None if finished else producer
+
+
+def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
+    """Return None only after winning production, or the build to wait for. Fail on uncertainty."""
+    # Each new build has a distinct ID, so successive claims for a key have different bodies.
+    #
+    # 1. Pair the producer's identity with the ETag of the same read.
+    # 2. Leave a live producer in place regardless of how long it has run.
+    # 3. Compete for that version alone so that two successors cannot both win.
+
+    # 1. pair the producer's identity with the ETag
+    observed = read_producer(edge, origin)
+
+    # 2. leave a live producer in place
+    if observed is not None:
+        producer = competing_build(observed, origin.build.id)
+        # A confirmed pass, failure or cancellation permits a claim. Promotions and
+        # shared failures still decide whether the winner has any work to submit.
+        finished = edge.producer_finished(origin.project, producer)
+        if waiting := producer_to_wait_for(producer, finished=finished):
+            return waiting
+
+    # 3. compete for that version
+    if write_producer(edge, origin, etag=observed[1] if observed else None):
+        return None
+    # Even if the winner has finished, dispatch queues its helper rather than looping
+    # on this agent. When the helper ends, plan_again rechecks results at the pinned keys.
+    return competing_build(read_producer(edge, origin), origin.build.id)
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +200,8 @@ def made_only(found: Mapping[Any, Manifest | None]) -> dict[Any, Manifest]:
 
 def stored_records(edge: Edge, project: str, key: str) -> list[Record]:
     listed = edge.store.list(layout.failure_records(edge.store.prefix, project, key))
-    found = (edge.store.get(item.key) for item in listed)
-    return [decoded(Record, b) for b in found if b is not None]
+    found = (edge.store.get_version(item.key) for item in listed)
+    return [decoded(Record, version[0]) for version in found if version is not None]
 
 
 def folders_at(edge: Edge, project: str, key: str) -> list[Folder]:
@@ -160,7 +234,7 @@ def held_of_tree(
 def create_record(edge: Edge, r: Record) -> None:
     """Write ``r`` once: a record already at its place is left as it is."""
     where = layout.failure_record(edge.store.prefix, r.project, r.key, r.build.id)
-    created = edge.store.create(where, encoded(r), "application/json")
+    created = edge.store.put_if_version(where, encoded(r), "application/json", etag=None)
     shown = f"s3://{edge.store.bucket}/{where}"
     edge.log(f"wrote the failure record {shown}" if created else f"{shown} exists; left as it is")
 

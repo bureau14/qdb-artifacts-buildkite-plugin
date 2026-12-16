@@ -18,14 +18,12 @@ class Build:
 
 @dataclass(frozen=True)
 class Job:
-    """``branch`` is the name the build runs under (BUILDKITE_BRANCH), a branch's or a tag's.
+    """The agent names the branch or tag in BUILDKITE_BRANCH and the step in BUILDKITE_STEP_KEY.
 
-    The last four are set by the plan step on a build it starts for a dependency:
-    ``root_build`` is the id of the build that made the plan (SNAPSHOT_PLAN), ``needs`` the
-    folders asked of this build (SNAPSHOT_NEEDS), ``writes_latest_files`` is false only when
-    SNAPSHOT_BRANCH_BUILD says ``false``, which the plan step writes into the pipeline it
-    uploads. ``rebuild`` and ``refs`` are SNAPSHOT_REBUILD and SNAPSHOT_REFS as a person set
-    them.
+    A dependency build receives the root build ID and requested folders in SNAPSHOT_PLAN and
+    SNAPSHOT_NEEDS. A person can set SNAPSHOT_REBUILD and SNAPSHOT_REFS on the root build.
+    The plan step sets SNAPSHOT_BRANCH_BUILD to ``false`` for jobs that must leave latest
+    files alone.
     """
 
     project: str
@@ -40,6 +38,7 @@ class Job:
     rebuild: str | None = None
     refs: str | None = None
     writes_latest_files: bool = True
+    step_key: str = ""
 
 
 def job_of(env: Mapping[str, str]) -> Job:
@@ -60,6 +59,7 @@ def job_of(env: Mapping[str, str]) -> Job:
         rebuild=env.get("SNAPSHOT_REBUILD"),
         refs=env.get("SNAPSHOT_REFS"),
         writes_latest_files=env.get("SNAPSHOT_BRANCH_BUILD") != "false",
+        step_key=env.get("BUILDKITE_STEP_KEY", ""),
     )
 
 

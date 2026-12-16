@@ -1,10 +1,8 @@
-"""What Buildkite's REST API says about a pipeline: its repository, and whether its
-configuration runs ``.buildkite/pipeline.py``.
+"""Read pipeline settings (``read_pipelines``) and producer status (``read_builds``).
 
-One GET per pipeline, with the token as a bearer (scope ``read_pipelines``). An answer 429 or
-5xx, and no answer at all, are tried again; a 404 names the project; an error is never read
-as an answer. No message contains the token, and a redirect is never followed, so the token
-goes to the API's host only.
+Both readers send the bearer token only to Buildkite's API host. They refuse redirects
+and retry network errors, rate limits and server errors. An unreadable build cannot give
+another build permission to produce its snapshot.
 """
 
 from __future__ import annotations
@@ -12,10 +10,12 @@ from __future__ import annotations
 import json
 import urllib.parse
 from dataclasses import dataclass
+from datetime import datetime
 
 import urllib3
 
 from ..errors import ArtifactsError
+from ..job import Build
 from ..retry import with_retry
 
 API = "https://api.buildkite.com"
@@ -69,12 +69,20 @@ def answer_of(url: str, token: str) -> tuple[int, bytes]:
     return status, body
 
 
+def fetch_answer(parts: tuple[str, ...], token: str, description: str) -> tuple[int, bytes]:
+    """Read a Buildkite resource and retry transient failures. Return its status and body."""
+    # The stored build URL is for display. Only the fixed API host may receive the token.
+    path = "/".join(urllib.parse.quote(part, safe="") for part in parts)
+    url = f"{API}/v2/organizations/{path}"
+    # Retry logs name the resource without including headers or response data.
+    return with_retry(lambda: answer_of(url, token), description, ATTEMPTS)
+
+
 def fetch_pipeline(slug: str, organisation: str, token: str) -> PipelineFacts:
-    """The facts of pipeline ``slug`` of ``organisation``. Raises ``PipelineNotFound`` for a
-    404 and ``ArtifactsError`` for any other answer that is not the pipeline."""
-    quoted = [urllib.parse.quote(part, safe="") for part in (organisation, slug)]
-    url = f"{API}/v2/organizations/{quoted[0]}/pipelines/{quoted[1]}"
-    status, body = with_retry(lambda: answer_of(url, token), f"pipeline {slug}", ATTEMPTS)
+    """Read the pipeline settings. Raise PipelineNotFound on 404 and ArtifactsError on
+    other unsuccessful responses."""
+    parts = (organisation, "pipelines", slug)
+    status, body = fetch_answer(parts, token, f"pipeline {slug}")
     if status == 404:
         raise PipelineNotFound(
             f"project {slug}: Buildkite has no pipeline {slug} in organisation "
@@ -87,3 +95,51 @@ def fetch_pipeline(slug: str, organisation: str, token: str) -> PipelineFacts:
         https_repository(answer["repository"]),
         GENERATOR_LINE in (answer["configuration"] or ""),
     )
+
+
+def producer_finished(answer: object, project: str, build: Build) -> bool:
+    """Check whether the recorded producer has stopped. Raise ArtifactsError on uncertainty."""
+    invalid = ArtifactsError(f"cannot verify the state of {project} build {build.number}")
+    # A number addresses a build within a pipeline. Its UUID must match the claim too.
+    if not (
+        isinstance(answer, dict)
+        and isinstance(answer.get("pipeline"), dict)
+        and answer["pipeline"].get("slug") == project
+        and answer.get("id") == build.id
+        and type(answer.get("number")) is int
+        and answer["number"] == build.number
+        and isinstance(answer.get("blocked"), bool)
+    ):
+        raise invalid
+    state = answer.get("state")
+    if state in ("scheduled", "running", "creating", "canceling", "blocked"):
+        return False
+    if state not in ("passed", "failed", "canceled"):
+        raise invalid
+    # Buildkite can report a blocked build as passed while it still has work to run.
+    if answer["blocked"]:
+        return False
+    # A terminal state alone cannot release the key before Buildkite records completion.
+    try:
+        finished = datetime.fromisoformat(answer.get("finished_at"))
+    except (TypeError, ValueError):
+        raise invalid from None
+    if finished.tzinfo is None:
+        raise invalid
+    return True
+
+
+def fetch_finished(project: str, build: Build, organisation: str, token: str) -> bool:
+    """Read the producer's status. Fail if Buildkite cannot confirm its identity or state."""
+    parts = (organisation, "pipelines", project, "builds", str(build.number))
+    description = f"{project} build {build.number}"
+    status, body = fetch_answer(parts, token, description)
+    # Even a 404 can mean that the token cannot see this build.
+    if status != 200:
+        raise ArtifactsError(f"{description}: Buildkite answered {status}")
+    try:
+        answer = json.loads(body)
+    except (ValueError, RecursionError):
+        # The response can include secrets, even in a decoder's error message.
+        raise ArtifactsError(f"{description}: invalid Buildkite response") from None
+    return producer_finished(answer, project, build)

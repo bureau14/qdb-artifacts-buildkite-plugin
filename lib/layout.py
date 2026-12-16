@@ -1,6 +1,7 @@
 """Every object key the plugin reads or writes.
 
     <prefix>/<project>/<key>/key.json                           what the key stands for
+    <prefix>/<project>/<key>/producer.json                      which build claimed production
     <prefix>/<project>/<key>/<platform>/<step id>/<file>        what one step made for one platform
     <prefix>/<project>/<key>/<platform>/<step id>/manifest.json the files of that upload, and who
                                                                 promoted them
@@ -56,6 +57,10 @@ def key_join(*parts: str) -> str:
 
 def key_json(prefix: str, project: str, key: str) -> str:
     return key_join(prefix, project, key, KEY_JSON)
+
+
+def producer(prefix: str, project: str, key: str) -> str:
+    return key_join(prefix, project, key, "producer.json")
 
 
 def at_key(prefix: str, project: str, key: str) -> str:

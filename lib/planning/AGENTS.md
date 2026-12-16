@@ -1,14 +1,12 @@
 # lib/planning/
 
-**What**: snapshot dependencies. This package is the command of three steps of
-a build: the plan step, its second run and the last step. The plan step of a
-root build makes the plan, which fixes the commit and the key of the build's
-project and of every snapshot dependency below it. When no dependency lacks a
-folder, the plan step uploads the build's pipeline at once, with the keys of
-its downloads written into it. When one does, the plan step starts a build of
-it and ends, and its second run uploads the pipeline after those builds ended.
-The last step records the steps that did not pass. The package uploads, downloads and promotes no step's files: the jobs do
-that with `lib/`.
+**What**: the plan step, its continuations and the last step coordinate snapshot
+builds. The root plan fixes each project's commit and key. Each parent starts
+its own missing dependency builds. Once inputs are ready, a pipeline with
+promotions competes to produce the snapshot at its full key. A continuation
+resumes the stored plan after dependency builds or a wait for another producer.
+The last step records failed promotions. Jobs use `lib/` for file transfers
+and promotions.
 
 `plan_step.py` and `last_step.py` hold what the steps decide, in order. Start
 there.
@@ -17,7 +15,7 @@ there.
 
 | File            | What                                                                                                                                                                                           | When to read                                                                                                                                                     |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `plan_step.py`  | the plan step and its second run, as a numbered list of decisions                                                                                                                              | what a build does and in which order; when nothing is built; when a build fails before it builds                                                                 |
+| `plan_step.py`  | the plan step and its continuations                                                                                                                                                            | what a build does and in which order; when nothing is built; when a build fails before it builds                                                                 |
 | `last_step.py`  | the last step                                                                                                                                                                                  | what the failure record of a build's own steps holds                                                                                                             |
 | `own_build.py`  | what a build learns of itself before the plan step decides: its generated pipeline, its plan, its key, what it promotes                                                                        | a root build against a build started for a dependency; what the build was asked for (`SNAPSHOT_NEEDS`)                                                           |
 | `planner.py`    | `make_plan`: the tree, the pins, who writes its branch's latest files, the keys                                                                                                                | how pins settle; the rule for `SNAPSHOT_BRANCH_BUILD`; `SNAPSHOT_REBUILD`                                                                                        |
@@ -29,15 +27,15 @@ there.
 | `pipeline.py`   | a generated pipeline as the plan step reads it: steps, configurations of the plugin, folders                                                                                                   | where a configuration of the plugin may lie in a document; what a step makes; a folder promoted twice                                                            |
 | `rule.py`       | what a generated pipeline may download and must name, held against the declaration of its commit and, for an entry without `step`, against the step ids that the plan holds for its dependency | why the plan step fails a pipeline before anything is built                                                                                                      |
 | `rewrite.py`    | the pipeline as the plan step uploads it                                                                                                                                                       | `keys` in a download entry; the build's `key`; the plugin's commit in every plugin key; the step that replaces one whose folders are all made                    |
-| `triggers.py`   | the trigger steps and the step of the second run                                                                                                                                               | what a started build is handed; why a trigger step is `soft_fail`; the order of the trigger steps                                                                |
+| `triggers.py`   | dependency triggers, wait-only helpers and continuations                                                                                                                                       | what a started build is handed; why a trigger step is `soft_fail`; the order of the trigger steps                                                                |
 | `records.py`    | failure records and the decisions over them                                                                                                                                                    | the reasons of a record; when another build's failure fails this one                                                                                             |
 | `failing.py`    | how a step fails: log, record, page, error                                                                                                                                                     | a `Refusal`; why an error of the store or of git writes no record                                                                                                |
 | `annotation.py` | what the plan step and the last step show on the build page                                                                                                                                    | the plan's table, whose first column is the tree; the line for a build that does not become the latest of its branch; the page of a failed build and its way out |
 | `picture.py`    | the tree of a plan as an SVG, which the plan step uploads as the artifact `snapshot-plan.svg` and its page shows                                                                               | how the picture is laid out; what a box says; why it needs no library and measures no font                                                                       |
 | `states.py`     | what becomes of each project of a plan, as its page says it: reused, built, failed, or builds and why                                                                                          | the reasons a key is not made and their order; which folders count for a project; why nothing of it is stored                                                    |
-| `edge.py`       | `Edge`, everything the steps read and change, and the build meta-data they keep                                                                                                                | the names of the meta-data; what a test fakes; where the plan is stored                                                                                          |
+| `edge.py`       | `Edge`, everything the steps read and change, and the build meta-data they keep                                                                                                                | producer claims and conditional replacement; API credentials; build meta-data and stored plans                                                                   |
 | `git.py`        | everything the steps ask of git                                                                                                                                                                | reading another repository without a checkout; why a failed command is never read as "no such ref"                                                               |
-| `buildkite.py`  | what Buildkite's API says of a pipeline                                                                                                                                                        | the token and its scope; retries; why no redirect is followed                                                                                                    |
+| `buildkite.py`  | pipeline settings and producer status from Buildkite's API                                                                                                                                     | the token and its scopes; retries; producer identity and completion; redirect policy                                                                             |
 | `agent.py`      | the `buildkite-agent` command                                                                                                                                                                  | meta-data, step outcomes, pipeline uploads, annotations, the upload of an artifact                                                                               |
 
 `requirements.txt` holds what the package imports beyond `lib/requirements.txt`:
@@ -46,16 +44,16 @@ the package's docstring and no code.
 
 **Invariants**:
 
-- In Buildkite the steps keep only the meta-data of their own build:
-  `snapshot-plan`, `snapshot-outcome` and `snapshot-promotes`; and one artifact,
-  the picture of the plan, `snapshot-plan.svg`, which nothing reads. In the bucket
-  they write `key.json`, latest files and failure records. Of these only the
-  failure records are read by the planning alone.
-- The plan step of the root build makes the plan and stores it. Its second run
-  and every build that it starts read the plan back. A build started for a
-  dependency computes no key and reads no template of the projects below it.
-  It reads its own templates from its checkout, to hold its pipeline to the
-  rule. Its project must be in the plan at the commit that it checked out.
+- The root build stores `snapshot-plan`. A continuation or dependency build
+  reads it without resolving refs or latest downloads again. A dependency
+  validates its checkout and templates against its place in that plan.
+- A build that queues a helper sets neither `snapshot-promotes` nor
+  `snapshot-outcome` just for waiting. The last step checks promotions only
+  when the outcome is `built`. The plan page uses `snapshot-plan.svg`.
+- `producer.json` survives the producer. Do not delete or expire it separately
+  from its key. Only a successful conditional write in this invocation allows
+  a build to submit a pipeline with promotions. A timeout, a lost response
+  or an unreadable build cannot grant permission.
 - The steps reach the outside through `Edge`, with one exception: `own_build`
   reads the generated pipeline from the path that the step's command wrote.
   `plan_step.py`, `own_build.py` and `last_step.py` act through `Edge`. The
@@ -158,10 +156,20 @@ the package's docstring and no code.
   build, and an older build that runs again does not move them back. A build
   started for a dependency asks git at that moment, because its ref may have
   moved since the plan was made.
-- The plan step starts a build with a trigger step and ends. Its second run is
-  a step of its own that waits for the trigger steps. A trigger step is
-  `soft_fail`, because the manifests say whether a dependency is usable and the
-  colour of its build does not.
+- A trigger uses `soft_fail` so the continuation can check the actual
+  promotions and failure records. A helper runs at the waiter's checkout
+  with `SNAPSHOT_WAIT_FOR` and queues behind the producer's last step.
+  Both builds must advertise `snapshot-wait-group`. The helper has a fresh
+  scheduling time, whereas a new job in the waiting build could go first.
+  If the same producer is still running and the request remains incomplete,
+  the continuation fails rather than starting another helper.
+- A claim covers every platform of one project and key because even a request
+  for one folder can submit the whole matrix. A parent claims its key only
+  when its inputs are ready. Otherwise the parent would hold its key while
+  its children compete for theirs. The plan step would also have to pass
+  the claim to its continuation.
+  The winner reads the manifests and failure records again to catch work
+  completed during the race.
 - `SNAPSHOT_NEEDS` names the folders that the dependent downloads, which the
   started build must make. A started build that finds all of them made at its
   key builds nothing. Otherwise it builds every step of its pipeline that is
@@ -196,16 +204,17 @@ the package's docstring and no code.
   an agent needs nothing installed to draw it. What is built first stands on
   the left: a tree with many projects at one depth then grows downwards, where
   a page has room.
-- A retried plan step of a root build plans again, and it reads the latest
-  files and the newest commits of the branches again. A key can therefore
-  change when that step is retried in the middle of a build.
+- Manual replay of a planning step or writer could write after a successor
+  takes over. The runner disables manual retry on the initial plan step.
+  `triggers.py` does so on continuations and `rewrite.py` on retained uploads
+  and promotions in pipelines with promotions. Automatic retries stay in the
+  same build. A person retries production with a fresh root build.
 - The steps name no agents, so they run on the default queue.
 
 **How to**:
 
-- Follow a decision: read the numbered list at the top of `plan_step.py`.
-  Decisions 1 to 4 are in `own_build.own_build`, and the rest are in
-  `first_run` and `second_run`, in the same order.
+- Follow a decision from `prepare_build` in `plan_step.py` to `first_run` or
+  `second_run` for missing dependencies and `dispatch` for producer selection.
 - Add a reason for which a build fails before it builds: raise a `Refusal`
   with `failing.refusal`, and give its kind a heading in
   `annotation.REFUSAL_HEADINGS`. When the refusal writes a failure record,

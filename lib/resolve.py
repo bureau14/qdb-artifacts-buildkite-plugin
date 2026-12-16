@@ -104,8 +104,11 @@ def walked_refs(ref: str, strict: bool) -> tuple[str, ...]:
 
 def named_key(store, where: str) -> str | None:
     """The key a latest file names; None when there is no such file."""
-    body = store.get(where)
-    return None if body is None else body.decode("utf-8").strip()
+    found = store.get_version(where)
+    if found is None:
+        return None
+    body, _etag = found
+    return body.decode("utf-8").strip()
 
 
 def made_step(
@@ -288,9 +291,11 @@ def resolve_dependency_keys(cfg: StoreConfig, resolved: ResolvedStep) -> dict[st
     """Return the given producer snapshot's direct dependency keys grouped by project."""
     store = destination_store(cfg)
     key_path = layout.key_json(store.prefix, resolved.project, resolved.key)
-    body = store.get(key_path)
-    if body is None:
+    found = store.get_version(key_path)
+    # Only a present document can tell the caller that a snapshot has no dependencies.
+    if found is None:
         raise ArtifactsError(f"Missing snapshot metadata at {key_path}")
+    body, _etag = found
     document = decoded(KeyJson, body)
     by_project: dict[str, list[Key]] = {}
     for project, key in document.deps:

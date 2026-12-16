@@ -260,7 +260,7 @@ steps:
 | `promote`    | object  | Makes an upload of its platform official, of this step's id or of the one its `step` names, and moves the branch's latest file.                                                                                                                                                       |
 | `debug`      | boolean | Enable bash `set -x` debug tracing in all hooks. Default: `false`.                                                                                                                                                                                                                    |
 | `plan`       | string  | Written by the runner (`qdb_pipeline.run`), never by a person: the plan step, the first step of a build of a `pipeline.py` that hands its pipeline to the runner, and the path at which its command puts the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies). |
-| `plan_again` | string  | Written by the plan step, never by a person: its second run, once the builds it started for dependencies have ended, and the path of the generated pipeline. See [Snapshot dependencies](#snapshot-dependencies).                                                                     |
+| `plan_again` | string  | The plan step supplies the generated pipeline path to resume its stored plan after dependencies or a producer wait. See [Snapshot dependencies](#snapshot-dependencies).                                                                                                              |
 | `last_step`  | boolean | Written by the runner (`qdb_pipeline.run`), never by a person: the last step of a build with a plan step, which runs after every other step and records which steps did not pass. See [Snapshot dependencies](#snapshot-dependencies).                                                |
 
 ### `upload` object keys
@@ -349,12 +349,13 @@ Supported archive formats for extraction: `.tar.gz`, `.tar.zst` / `.tar.zstd`, `
 | `pre-command`   | Fails a step that uploads or promotes without a step id, and a step whose `upload` block names no `files`, then downloads the files of the steps each entry takes. Every entry is resolved before a file is fetched. |
 | `post-command`  | Uploads the matched files, also after a failed command, so that the files of a failed build can be read. Promotes only after a command that passed and an upload that was not empty.                                 |
 
-The plan step, its second run and the last step of a build (options `plan`, `plan_again` and `last_step`, see [Snapshot dependencies](#snapshot-dependencies)) run their own command in `post-command` and nothing else. They install `lib/planning/requirements.txt` besides `lib/requirements.txt`, into a virtual environment of their own.
+The plan step, its continuations and the last step of a build (options `plan`, `plan_again` and `last_step`, see [Snapshot dependencies](#snapshot-dependencies)) run their own command in `post-command` and nothing else. They install `lib/planning/requirements.txt` besides `lib/requirements.txt`, into a virtual environment of their own.
 
 ### The bucket
 
 ```text
 <prefix>/<project>/<key>/key.json                           what the key stands for
+<prefix>/<project>/<key>/producer.json                      which build claimed production
 <prefix>/<project>/<key>/<platform>/<step id>/<files>       what one step made for one platform
 <prefix>/<project>/<key>/<platform>/<step id>/manifest.json the files of that upload, and who promoted them
 <prefix>/<project>/<key>/failures/<build id>.json           a build of this key failed, and why
@@ -362,6 +363,7 @@ The plan step, its second run and the last step of a build (options `plan`, `pla
 ```
 
 - **The key** says what a build was built from: the project's commit, a dash, and 32 hex digits of the SHA-256 of `key.json`, the canonical JSON of `{"commit", "deps": [[<project>, <key>], ...], "project"}`. `deps` holds the key of every build it downloads from another project. It holds no branch or tag, so builds of the same commits share a key under any name. Reading `key.json` down from any key gives every commit of its tree. A build without a plan step computes a key of its own, with `"build": "<build id>"` in it.
+- **The producer claim** (`producer.json`) identifies the build that claimed the right to run jobs for this project and key. Keep the claim with the key even after the build ends. A successor checks that the recorded build has stopped and replaces the claim only if its ETag still matches the one it read. Deleting the claim skips that check. Only a promoted manifest makes a folder reusable.
 - **The manifest** names a step's files and the build that uploaded them (`files`, `uploaded`), and, once a promote made them official, the build that promoted them (`promoted`). The first promote wins and nothing changes a promoted manifest: an upload into a promoted folder writes nothing. A download takes the files the manifest names.
 - **The branch's latest file** names the key of the latest build of a branch that made a step for a platform. A promote writes it; the last writer wins.
 
@@ -448,10 +450,15 @@ The plan step fails a build whose generated pipeline breaks one of these, before
 
 ### How a build runs
 
-1. The runner saves the generated pipeline as an artifact of the build and prints, in its place, the plan step and the last step. Both are in one concurrency group per pipeline and commit.
-2. The plan step's command downloads that pipeline; then the plugin plans. A build whose every step is made at its key builds nothing. Else the dependencies that lack a step are started, each as a build of its own pipeline, and the plan step runs a second time when they have ended. Else the pipeline is uploaded, with the key of every step a download takes and the build's own key written into it; a step whose folders are all made is replaced by one that names the build that made them.
-3. The jobs download, upload and promote at those keys.
-4. The last step records the steps that did not pass.
+1. The runner saves the generated pipeline as a build artifact and submits the plan step and the last step.
+2. The plan step downloads that pipeline. If all requested folders are promoted at the planned key, the build reuses them immediately. A pipeline that promotes nothing runs on every request.
+3. Each parent starts its own build for each missing dependency. When those builds end, the parent resumes its stored plan and checks the folders it needs.
+4. For a pipeline with promotions, only one build at a time can run the matrix for a project and full snapshot key. A pipeline without promotions runs independently on every request. Different dependency keys at the same commit give different claims. The producer checks again for promotions and failures before it submits jobs. If all of a step's folders are already promoted, the planner replaces its command with one that prints which builds made them. The replacement keeps the step's key and dependencies.
+5. The jobs download, upload and promote at the planned keys. The last step records which steps did not pass.
+
+If another build is producing the snapshot, the waiting build starts a **wait-only helper** at its own checkout. Buildkite queues the helper's single command behind the producer's last step without occupying an agent. When the helper ends, the waiting build resumes its stored plan and checks promotions, failures and the producer again. A stopped producer allows another build to claim the remaining work if no shared failure prevents it.
+
+On both the producer and the waiting build, the runner must set `snapshot-wait-group` to `snapshot/finish/<build id>` using that build's own ID. This is the ordered concurrency group for its last step. The planner fails instead of submitting another matrix if it cannot verify the producer, if either group is missing or mismatched, or if the same producer is still running after the wait and the request is still incomplete. The job log identifies the build when its identity is available.
 
 The plan step's page shows the tree of the build twice. A picture, the build's artifact `snapshot-plan.svg`, has what is built first on the left and the build itself on the right, with an arrow from a project to each project that takes it. A table has a row for each project under the project that takes it, with its commit and the branch or tag it is taken from, marked when `SNAPSHOT_REFS` gave it; a project that several take is written out once. When a build of the tree does not become the latest successful build of its branch (see "Who writes a branch's latest files"), a column says yes or no of every project that the plan builds, and of a reused one that it is not built here. Below the table the page names each download of the pipeline's own project at another branch: the key leaves such a download out, and its job reads that branch's latest build when it runs. The key of every project is behind the line "Snapshot keys".
 
@@ -473,7 +480,7 @@ The picture and the table say of each project what becomes of it, and a line abo
 | new `<project>`             | the commit was built before, and a project that it takes is not reused                                                   |
 | not built with these before | the commit was built before, and every project that it takes is reused, but it was never built with these builds of them |
 
-The page is drawn when the plan step runs and again at its second run, after the builds that it started have ended, and it reads the bucket each time. A build knows which steps it is asked for and which steps it takes of its dependencies, so the state of those projects is the decision the plan step takes. Of a project further down, the page knows only the steps that it finds at the key. Such a project reads as reused while a build of its key still runs, or was cancelled, after it promoted some steps; the build above it then still starts a build of it.
+The plan step reads the bucket and draws the page on each run, including after a producer wait. A build knows which steps it is asked for and which steps it takes of its dependencies, so the state of those projects is the decision the plan step takes. Of a project further down, the page knows only the steps that it finds at the key. Such a project reads as reused while a build of its key still runs, or was cancelled, after it promoted some steps; the build above it then still starts a build of it.
 
 ### Variables
 
@@ -483,19 +490,20 @@ The page is drawn when the plan step runs and again at its second run, after the
 | `SNAPSHOT_REFS`         | a person                              | `project=ref` for each dependency the root build takes from that ref, with spaces between them.     |
 | `SNAPSHOT_PLAN`         | the plan step, on a build it starts   | The root build's id, whose meta-data holds the plan.                                                |
 | `SNAPSHOT_NEEDS`        | the same                              | The platforms and step ids the dependent downloads.                                                 |
+| `SNAPSHOT_WAIT_FOR`     | the plan step, on a wait-only helper  | The producer's build ID. The runner queues the helper behind that build's last step.                |
 | `SNAPSHOT_BRANCH_BUILD` | the plan step, on the jobs it uploads | `false`: the job writes no latest file of its branch.                                               |
 
-The plan step of a root build asks Buildkite's API (scope `read_pipelines`) for the repository and configuration of every pipeline of its plan, with the token in `ARTIFACTS_BUILDKITE_TOKEN`, else in the SSM parameter `/services/buildkite/credentials/artifacts/buildkite-api-token`.
+The plugin reads the Buildkite API token from `ARTIFACTS_BUILDKITE_TOKEN` or, if unset, from the SSM parameter `/services/buildkite/credentials/artifacts/buildkite-api-token`. The token needs `read_pipelines` for the root build to read each pipeline's repository and configuration. It also needs `read_builds` so that any build, including a dependency build, can check whether another build has finished producing a snapshot.
 
 ### When a build fails
 
-A build that failed says why on its page. Its own steps that did not pass are named; a dependency that failed is followed down its failure records to the builds that failed, and the page ends with how to retry. A build that failed before it built because of its pipeline is no job to retry; one whose plan step could not download the pipeline is.
+The build page names the failed steps and follows dependency failures to the original builds. A missing dependency that failed under the same plan stops the build. A build also shares another producer's hard failure at the same key if it covers all the requested folders still missing and was recorded more than five seconds after the root build began. This gives a new root a chance to retry even if it starts just before the producer records the failure.
 
-A failed step is not built twice for nothing: a build that needs a key whose build failed under the same plan fails at once, and so does a build that waited while another build of the same key failed. A root build started after that failure builds the key again.
+Fix the cause and **start a fresh root build**. It reuses folders already promoted at the keys it plans. A planned pipeline with promotions disables manual retries of upload and promotion jobs because another build may have taken over. Automatic retry settings still apply.
 
 ### Limits
 
-- The plan step, its second run and the last step name no agents, so they run on the default queue.
+- The plan step, its continuations and the last step name no agents, so they run on the default queue.
 - A build of only part of its pipeline (picked by `QDB_PIPELINE_FILTER`, or by its build message) runs without the plan step; what its downloads of another project take is decided when each job runs.
 - A branch of one name is taken to have left the same release line in every repository that has it. Where it did not, a build started for a dependency may write latest files that its branch's own build would not, until that build runs.
 
@@ -642,7 +650,7 @@ For **AWS S3**, the agent's IAM role is used -- no explicit credentials needed.
 
 For **Cloudflare R2**, set `ARTIFACTS_BACKEND=r2` and provide the R2 credentials above.
 
-On R2 the plugin picks the key pair by what the caller does. A download, and the library's `load_store_config`, `resolve_artifacts` and `download_artifacts`, use the read-only key pair, which can only read. An upload, a promote, the plan step, its second run and the last step write to the bucket and use the read-write key pair. The read-only token needs no permission to write, so a job that only downloads cannot overwrite an artifact or move a latest file.
+On R2 the plugin picks the key pair by what the caller does. A download, and the library's `load_store_config`, `resolve_artifacts` and `download_artifacts`, use the read-only key pair, which can only read. An upload, a promote, the plan step, its continuations and the last step write to the bucket and use the read-write key pair. The read-only token needs no permission to write, so a job that only downloads cannot overwrite an artifact or move a latest file.
 
 A store that has no read-only key pair yet still works: a reader then uses the read-write key pair and the job log says `WARNING: no read-only R2 key pair is configured`. A store that has half a read-only pair, or a placeholder in it, fails the job. For a program outside Buildkite, `load_store_config(ssm)` takes the read-only pair, and `load_store_config(ssm, WRITE)`, with `WRITE` from `lib.config`, takes the read-write one. The S3 backend has no key pair of the plugin: it signs with the agent's IAM role for every caller, and a role that can only read the bucket makes a reader read-only.
 

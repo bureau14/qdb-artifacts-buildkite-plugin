@@ -17,7 +17,8 @@ runs no real Buildkite build and reaches no real store.
 | `test_security.py`              | an archive writes nothing outside its output directory, and the Buildkite API token shows nowhere                                                                      | the two properties that are no happy path                                                             |
 | `test_entry_filters.py`         | what an entry filter extracts, and under which name, from a tar, a tar.gz and a zip                                                                                    | the stripping of an entry filter's directory from output paths                                        |
 | `outside_caller.py`             | a program that calls `download_artifacts`, `Branch`, `Key`, `load_store_config` and `read_manifest` as the README shows, run by `test_jobs.py` in a process of its own | changing one of those names or its arguments                                                          |
-| `planning/builds.py`            | the world of builds: projects generated from a graph, a platform matrix and step ids, and a simulated Buildkite                                                        | what a generated project looks like; how a trigger step, a job and a failed step are played           |
+| `planning/builds.py`            | the world of builds: projects generated from a graph, a platform matrix and step ids, and a simulated Buildkite                                                        | how to advance one job or suspend a trigger between child creation and completion                     |
+| `planning/test_producers.py`    | concurrent snapshot requests before promotion                                                                                                                          | producer selection, wait-only helpers and pinned continuations                                        |
 | `planning/fakes.py`             | the fakes behind `Edge`: the store, git, the agent and Buildkite's pipelines, in memory                                                                                | what a fake answers; adding a question to `Edge`                                                      |
 | `planning/test_builds.py`       | the four guarantees of snapshot dependencies, and the rule for a branch's latest files, over played builds                                                             | which guarantee a change touches; the layouts of branches, tags and pins that the rule is tested over |
 | `planning/test_planning.py`     | the key, the declaration of a template, the step ids of a plan and the rewrite, without builds, and the release line of a branch, asked of real git                    | a change to the key, to the reading of templates, to the rewrite or to `lines.release_line`           |
@@ -37,6 +38,10 @@ runs no real Buildkite build and reaches no real store.
   tree into a repository of one commit, as an agent checks the plugin out. It
   runs the hooks there with bash, in the environment that an agent gives a
   job.
+- `World.advance` plays one ready job. A test can call `start_child` and
+  `finish_child` separately to pause a synchronous trigger. The test chooses
+  when the helper runs, so the simulation checks the planner's decisions
+  without testing Buildkite's queue order.
 - The world of builds runs the plugin's own functions for the planning and for
   the parts of a job: `plan_step`, `plan_step_again`, `last_step`,
   `options.options_of`, `resolve.entry_steps`, `upload.capture_step` and

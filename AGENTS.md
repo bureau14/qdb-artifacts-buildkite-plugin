@@ -13,7 +13,7 @@ plan step and the last step that this plugin runs.
 `README.md` is the reference for a person who writes a pipeline. These files are
 for a person who changes the plugin, and they use the README's words without
 defining them again: project, platform, step id, key, `key.json`, manifest,
-captured and promoted, the branch's latest file, the plan step, its second run,
+captured and promoted, the branch's latest file, the plan step, its continuations,
 the last step, the root build, the plan, snapshot dependency, latest successful
 dependency, pin and release line. Read the README's sections "The bucket" and
 "Snapshot dependencies" first.
@@ -27,7 +27,7 @@ dependency, pin and release line. Read the README's sections "The bucket" and
 | `hooks/`                  | the three hooks that the agent runs, which share `lib/shared.bash`                                                                        | which hook does what; when `pre-command` and `post-command` leave without starting Python          |
 | `artifacts.py`            | the command line that the hooks start                                                                                                     | why it lies outside the package                                                                    |
 | `lib/`                    | the job's side, which uploads, downloads and promotes, and the library for a caller outside Buildkite                                     | see `lib/AGENTS.md`                                                                                |
-| `lib/planning/`           | the plan step, its second run and the last step                                                                                           | see `lib/planning/AGENTS.md`                                                                       |
+| `lib/planning/`           | the plan step, its continuations and the last step                                                                                        | see `lib/planning/AGENTS.md`                                                                       |
 | `tests/`                  | the suite                                                                                                                                 | see `tests/AGENTS.md`                                                                              |
 | `.buildkite/pipeline.yml` | the plugin's own pipeline, which runs ruff and the suite                                                                                  | changing what CI runs; the Python version the suite runs on                                        |
 | `ruff.toml`, `pytest.ini` | the lint rules, and the paths from which the suite imports                                                                                | a lint rule; why a test module imports `world`, `builds` and `fakes` by name                       |
@@ -41,7 +41,7 @@ dependency, pin and release line. Read the README's sections "The bucket" and
   keys, the labels and the plugin's blocks of those pipelines, and no command,
   environment or agent. Every other name in the suite is invented.
 - `lib/` does not import `lib/planning/` at module level. `lib/cli.py` imports
-  it inside `run_plan_side`, for the plan step, its second run and the last
+  it inside `run_plan_side`, for the plan step, its continuations and the last
   step. Only those steps install `lib/planning/requirements.txt`, into a virtual
   environment of their own. Every other job, and a caller of the library, runs
   without PyYAML.
@@ -54,16 +54,17 @@ dependency, pin and release line. Read the README's sections "The bucket" and
 - The plugin and the runner state the same rules in two places, and a change to
   one changes the other:
 
-  | Rule                                                             | Here                                                         | In the runner (`qdb_pipeline/`)                          |
-  | ---------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------- |
-  | a `pipeline.py` hands its pipeline to the runner                 | `RUNNER_SHAPE`, `lib/planning/places.py`                     | `SHAPE`, `decision.py`                                   |
-  | a plugin key names this plugin                                   | `is_plugin_key`, `lib/planning/pipeline.py`                  | `names_plugin`, `artifacts_plugin.py`                    |
-  | the name of an option key                                        | `as_agent_names`, `lib/options.py`                           | `option_name`, `artifacts_plugin.py`                     |
-  | the form of a step id                                            | `STEP_ID`, `lib/layout.py`                                   | `STEP_ID`, `templates.py`                                |
-  | the options of the plan step and the last step                   | `plan` and `last_step`, `lib/options.py`                     | `plan_steps.py`                                          |
-  | the time a build began, as meta-data                             | `ARRIVED`, `lib/planning/edge.py`, which reads it            | `ARRIVED`, `runner.py`, which sets it                    |
-  | the meta-data that says how the plan step ended                  | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets  | the last step's command, `plan_steps.py`, which tests it |
-  | the priority and the timeout of the plan step and its second run | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py` | `plan_steps.py`                                          |
+  | Rule                                                            | Here                                                         | In the runner (`qdb_pipeline/`)                          |
+  | --------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------- |
+  | a `pipeline.py` hands its pipeline to the runner                | `RUNNER_SHAPE`, `lib/planning/places.py`                     | `SHAPE`, `decision.py`                                   |
+  | a plugin key names this plugin                                  | `is_plugin_key`, `lib/planning/pipeline.py`                  | `names_plugin`, `artifacts_plugin.py`                    |
+  | the name of an option key                                       | `as_agent_names`, `lib/options.py`                           | `option_name`, `artifacts_plugin.py`                     |
+  | the form of a step id                                           | `STEP_ID`, `lib/layout.py`                                   | `STEP_ID`, `templates.py`                                |
+  | the options of the plan step and the last step                  | `plan` and `last_step`, `lib/options.py`                     | `plan_steps.py`                                          |
+  | the time a build began, as meta-data                            | `ARRIVED`, `lib/planning/edge.py`, which reads it            | `ARRIVED`, `runner.py`, which sets it                    |
+  | the meta-data that says how the plan step ended                 | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets  | the last step's command, `plan_steps.py`, which tests it |
+  | the priority and timeout of planning steps                      | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py` | `plan_steps.py`                                          |
+  | the last step's concurrency group, `snapshot/finish/<build id>` | `wait_pipeline` passes the build id in `SNAPSHOT_WAIT_FOR`   | the runner advertises the group in `snapshot-wait-group` |
 
 **Why**:
 
