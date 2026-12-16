@@ -35,7 +35,7 @@ only `cli.py` reaches it.
 | `markdown.py`   | the Markdown of an annotation: a code span, a table, a block that opens on a click                          | why a name is in a code span; the escaped pipe                                                                                |
 | `errors.py`     | `ArtifactsError`                                                                                            | which failures the library explains                                                                                           |
 | `log.py`        | lines of the job log                                                                                        | the `[artifacts]` prefix                                                                                                      |
-| `planning/`     | the plan step, its second run and the last step                                                             | see `planning/AGENTS.md`                                                                                                      |
+| `planning/`     | the plan step, its continuations and the last step                                                          | see `planning/AGENTS.md`                                                                                                      |
 
 `requirements.txt` holds what every job installs.
 
@@ -66,23 +66,20 @@ only `cli.py` reaches it.
 - `step: []` in a download entry reads as no `step`. `plugin.yml` declares a
   list of at least one item, so an agent that checks options against it refuses
   the empty list.
-- A stored document is a frozen dataclass that is written as canonical JSON:
-  a manifest, a plan and a failure record by `codec.encoded`, and `key.json` by
-  `key.key_document` with `codec.canonical_json`. A key is a hash of the bytes
-  of `key.json`, so a change to `canonical_json` or to `key_document` changes
-  every key.
+- `codec.encoded` writes manifests, plans, producer claims and failure records
+  as canonical JSON from frozen dataclasses. `key.key_document` and
+  `codec.canonical_json` define the bytes of `key.json`. A change to either
+  changes every key.
 - A failure that the library can explain raises `ArtifactsError`. Any other
   failure raises the exception of boto3, of zstandard, of dacite or of the
   standard library. dacite raises when a stored document or an option does not
   fit its dataclass. `options.options_of` raises `ArtifactsError` for a `parallel`
   or `concurrency` that is not a whole number of at least 1, before any work
   starts.
-- A caller opens the store for what it does: `open_destination(READ)` for the
-  download, `open_destination(WRITE)` for the upload, the promote and the steps
-  of `planning/`, which write `key.json` and failure records. A caller that
-  names no access reads, so `load_store_config(ssm)` of a program outside
-  Buildkite never gets the key pair that can write. A new caller that writes
-  must say `WRITE`.
+- Downloads open the store with `open_destination(READ)`. Uploads, promotions
+  and planning steps use `open_destination(WRITE)`. Planning can write
+  `key.json`, `producer.json`, latest files and failure records. A caller
+  that omits the access mode requests read access.
 - The names that `__init__.py` exports are what a program outside Buildkite
   calls. The README's "Resolve and download artifacts outside the plugin"
   documents them. `tests/outside_caller.py` calls `download_artifacts`,

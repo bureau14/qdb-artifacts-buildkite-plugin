@@ -331,22 +331,15 @@ def failed_steps(r: Record) -> list[str]:
     return [f"{f.folder}: step {f.step_key}: {f.outcome or 'did not finish'}" for f in r.failed]
 
 
-def failure_lines(
-    plan: Plan, r: Record, records: Mapping[str, Record]
-) -> tuple[list[str], list[tuple[str, Build]]]:
-    """What the record ``r`` says, each cause followed down to the builds that failed; and
-    the builds whose failed job a person retries, each with its pipeline. Many ways can lead
-    to one record, which is shown once."""
+def failure_lines(plan: Plan, r: Record, records: Mapping[str, Record]) -> list[str]:
+    """Follow causes to the original failures and show each record once."""
     lines: list[str] = []
-    retry: list[tuple[str, Build]] = []
     shown = {r.key}
 
     def say(depth: int, *texts: str) -> None:
         lines.extend(INDENT * depth + t for t in texts)
 
     def record(r: Record, depth: int) -> None:
-        """Its reason, which no retry cures; its failed steps, or the build it shares them
-        with; and each of its causes."""
         failed = failed_steps(r)
         if r.reason is not None:
             say(depth, REASON_TEXTS[r.reason])
@@ -354,10 +347,8 @@ def failure_lines(
             say(depth, SHARED.format(number=r.shared_with.number))
             say(depth + 1, failed_in(r.project, r.shared_with))
             say(depth + 2, *failed)
-            retry.append((r.project, r.shared_with))
         elif failed:
             say(depth, *failed)
-            retry.append((r.project, r.build))
         for c in r.caused_by:
             cause(c, depth)
 
@@ -374,22 +365,7 @@ def failure_lines(
             record(found, depth + 2)
 
     record(r, 1)
-    return lines, retry
-
-
-def retry_sentence(builds: Iterable[tuple[str, Build]], root: str) -> str:
-    """How to retry: each failed job, then a new build of ``root``; with no job to retry, a
-    new build once the cause is fixed."""
-    jobs = list(dict.fromkeys(f"`{pipeline}` `{b.number}`" for pipeline, b in builds))
-    reused = "Everything that passed is reused."
-    if not jobs:
-        return f"To retry: start a new build of `{root}` when the cause is fixed. {reused}"
-    named = jobs[0] if len(jobs) == 1 else f"{', '.join(jobs[:-1])} and {jobs[-1]}"
-    one = len(jobs) == 1
-    return (
-        f"To retry: retry the failed job{'' if one else 's'} in {named}. When "
-        f"{'it passes' if one else 'they pass'}, start a new build of `{root}`. {reused}"
-    )
+    return lines
 
 
 def failure_annotation(plan: Plan, r: Record, records: Mapping[str, Record]) -> str:
@@ -405,5 +381,10 @@ def failure_annotation(plan: Plan, r: Record, records: Mapping[str, Record]) -> 
     built = r.reason is None and not r.caused_by and r.shared_with is None
     why = "did not give its snapshot:" if built else "was not built, because:"
     head = f"{r.project} build {r.build.number} {why}"
-    lines, retry = failure_lines(plan, r, records)
-    return f"{title}\n\n{fenced([head, *lines])}\n\n{retry_sentence(retry, plan.root.project)}"
+    lines = failure_lines(plan, r, records)
+    # A passed command alone does not make its files reusable.
+    remedy = (
+        f"Fix the cause and start a new build of `{plan.root.project}`. "
+        "It reuses folders already promoted at the keys it plans."
+    )
+    return f"{title}\n\n{fenced([head, *lines])}\n\n{remedy}"

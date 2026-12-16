@@ -1,9 +1,8 @@
 """The last step of a build with a plan step: record what failed.
 
-It runs after every other step. When the plan step uploaded the pipeline (outcome ``built``), the
-folders whose step did not pass and that are not made at the build's key go into one failure
-record, written once, and onto the page. A job retried later promotes its folder itself: the
-manifest decides, never the record.
+After every other step ends, only a build that submitted its pipeline can record a failed
+promotion. The record and the page list folders whose jobs did not pass and whose manifests
+still show no promotion. A waiting build leaves the producer's results alone.
 """
 
 from __future__ import annotations

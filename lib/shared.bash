@@ -55,8 +55,8 @@ plugin_has_block() {
   [[ -n "$(compgen -v "BUILDKITE_PLUGIN_${PLUGIN_PREFIX}_${1}_")" ]]
 }
 
-# The plan step, its second run and the last step run the planning side, which
-# needs PyYAML. No other step does, so no other job on any platform installs it.
+# Only the plan step, its continuations after dependencies or a producer wait,
+# and the last step need PyYAML.
 step_plans() {
   plugin_has_any PLAN PLAN_AGAIN LAST_STEP
 }

@@ -202,26 +202,52 @@ def show_plan(
     edge.agent.annotate(plan_annotation(p, job.project, outside, found), "info", PLAN_CONTEXT)
 
 
+def refreshed_build(
+    found: Mapping[Folder, Manifest | None],
+    generated: Generated,
+    p: Plan,
+    origin: Origin,
+    promotes: frozenset[Folder],
+    needs: frozenset[Folder],
+    named: Mapping[str, str] | None,
+) -> OwnBuild:
+    """Derive completed folders and remaining downloads from the same manifests."""
+    made = made_only(found)
+    step_ids = {project: n.steps for project, n in p.projects.items()}
+    # A step that the rewrite replaces no longer needs its inputs.
+    takes = needed_folders(generated.steps, origin.project, made, step_ids)
+    return OwnBuild(generated, p, origin, promotes, needs, made, takes, named)
+
+
 def own_build(job: Job, edge: Edge, path: str, stored: Plan | None) -> OwnBuild:
-    """What the build whose command put the generated pipeline at ``path`` knows of itself.
-    ``stored`` is its plan when it had one from the start, as a build started for a dependency
-    and every second run have: such a build has its key before its pipeline is judged, so a
-    broken rule is recorded too. The page shows the plan, also of a build that is asked for
-    what it cannot give, which knows of no folder that is asked for."""
+    """Load the generated pipeline and show its plan even if it cannot supply the request."""
+    # A dependency build or a continuation already knows its key through the stored plan.
+    #
+    # 1. Check the download before opening the file. A failed download leaves no record.
+    # 2. Establish the key before validation when possible so a refusal can name it.
+    # 3. Check the requested folders and show the plan even on refusal.
+    # 4. Report which folders the build still needs at the start of this run.
+
+    # 1. check the download
     check_command(job, edge, path)
+
+    # 2. establish the key
     origin = None if stored is None else create_own_key_json(job, edge, stored)
     generated = generated_pipeline(job, edge, path, origin)
     named = named_refs(job, edge) if stored is None else None
     p = made_plan(job, edge, generated, named) if stored is None else stored
     origin = origin or create_own_key_json(job, edge, p)
+
+    # 3. check the requested folders
     outside = left_out(generated.steps, job.project, branch_ref(job.branch))
     try:
         promotes, needs = promoted_and_needed(job, edge, generated, p, origin)
     except Refusal:
         show_plan(job, edge, p, outside, {})
         raise
-    made = made_only(manifests_at(edge, job.project, origin.key, promotes))
-    step_ids = {project: n.steps for project, n in p.projects.items()}
-    takes = needed_folders(generated.steps, job.project, made, step_ids)
-    show_plan(job, edge, p, outside, {job.project: needs, **takes})
-    return OwnBuild(generated, p, origin, promotes, needs, made, takes, named)
+
+    # 4. report which folders the build still needs
+    found = manifests_at(edge, job.project, origin.key, promotes)
+    own = refreshed_build(found, generated, p, origin, promotes, needs, named)
+    show_plan(job, edge, p, outside, {job.project: needs, **own.takes})
+    return own
