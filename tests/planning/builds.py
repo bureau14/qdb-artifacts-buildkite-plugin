@@ -382,6 +382,20 @@ LAST_STEP = {
 FAILED = ("hard_failed", "broken")
 
 
+def initial_steps(wait_for: str | None) -> list[dict]:
+    # A helper has its own arrival time but queues behind another build's last step.
+    if wait_for:
+        return [{"key": "wait", "concurrency_group": f"snapshot/finish/{wait_for}"}]
+    return [dict(PLAN_STEP), dict(LAST_STEP)]
+
+
+def trigger_outcome(step: dict, child_state: str) -> str:
+    if child_state == "passed":
+        return "passed"
+    # A soft failure lets the planner judge the child's results for itself.
+    return "soft_failed" if step.get("soft_fail") else "hard_failed"
+
+
 class World:
     """Repositories of the projects of ``graph``, the store, and Buildkite playing builds.
 
@@ -469,12 +483,7 @@ class World:
     def start(self, project: str, branch: str, commit: str | None, env: dict) -> Build:
         """Start an ordinary build or a wait-only helper without running a step."""
         number, n = next(self.numbers[project]), next(self.ids)
-        owner = env.get("SNAPSHOT_WAIT_FOR")
-        # A helper has its own arrival time but queues behind another build's last step.
-        if owner:
-            steps = [{"key": "wait", "concurrency_group": f"snapshot/finish/{owner}"}]
-        else:
-            steps = [dict(PLAN_STEP), dict(LAST_STEP)]
+        wait_for = env.get("SNAPSHOT_WAIT_FOR")
         build = Build(
             project=project,
             number=number,
@@ -483,11 +492,11 @@ class World:
             branch=branch,
             commit=commit or self.hosting.checked_out(project, branch),
             env=dict(env),
-            steps=steps,
+            steps=initial_steps(wait_for),
             started=int(self.clock()),
         )
         # Only a runner that queues a last step advertises a group for helpers.
-        if not owner:
+        if not wait_for:
             meta = self.agents.meta_data[build.id]
             meta["snapshot-arrived"] = str(build.started)
             meta["snapshot-wait-group"] = f"snapshot/finish/{build.id}"
@@ -639,10 +648,8 @@ class World:
         """Complete a synchronous trigger once its child has stopped."""
         child = build.pending[step["key"]]
         assert not child.pending and self.next_step(child) is None
+        outcome = trigger_outcome(step, child.state)
         del build.pending[step["key"]]
-        # A soft failure lets the planner judge the child's results for itself.
-        failure = "soft_failed" if step.get("soft_fail") else "hard_failed"
-        outcome = "passed" if child.state == "passed" else failure
         self.record_outcome(build, step, outcome)
         return outcome
 
