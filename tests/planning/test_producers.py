@@ -40,6 +40,7 @@ def start_wait(world, waiter, producer):
     assert (helper.commit, helper.branch) == (waiter.commit, waiter.branch)
     assert helper.started > producer.started
     assert len(helper.steps) == 1
+    # Only the producer's group puts the helper behind the job that records failures.
     assert helper.steps[0]["concurrency_group"] == f"snapshot/finish/{producer.id}"
     return trigger, helper
 
@@ -104,7 +105,7 @@ def test_upload_only_roots_do_not_compete(worlds, shape):
     """Check that an unpromoted capture cannot fulfill another request."""
     matrix, steps = shape
     world = worlds({"core": ()}, *shape)
-    # Omit the separate check too, so none of the uploads can become reusable.
+    # Build the template from uploads alone. The usual check step would promote notes.
     uploads = [build_step("core", v, [], step=s, promotes=False) for v in matrix for s in steps]
     files = {
         ".buildkite/steps.yml": yaml.safe_dump({"steps": uploads}),
@@ -180,6 +181,7 @@ def test_an_early_helper_exit_does_not_release_a_live_producer(worlds, early):
         world.play(helper)
     world.finish_child(waiter, trigger)
     assert world.play(waiter).state == "failed"
+    # The first upload contained the helper trigger and continuation. A second would loop.
     assert len(world.agents.uploads[waiter.id]) == 1
     assert waiter.children == [helper] and not writers([waiter])
     assert not world.records()
@@ -202,7 +204,7 @@ def test_an_interrupted_submission_is_not_a_shared_hard_failure(worlds, monkeypa
     assert not world.agents.uploads[producer.id]
     world.record_outcome(producer, producer.steps[0], "hard_failed")
 
-    # Even a recent record of unfinished promotions cannot stop another root.
+    # Record late enough to share a hard failure. Only the empty outcome rules it out.
     world.now += SHARED_AFTER + 1
     assert world.play(producer).state == "failed"
     (record,) = world.records()
@@ -213,8 +215,8 @@ def test_an_interrupted_submission_is_not_a_shared_hard_failure(worlds, monkeypa
 
 @pytest.mark.parametrize("stop", ["lost-reply", "canceled", "partial", "hard-failure", "finished"])
 def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
-    """Interrupt production and race two successors against the same stored version."""
-    # A job can stop before submission, after some promotions or after a hard failure.
+    """Resume two waiters when the producer stops early, fails or finishes its work."""
+    # Only missing folders can pass to a successor, and a shared failure can prevent retry.
     #
     # 1. Pause a producer and two waiting builds before the first promotion.
     # 2. Stop the producer and interleave the two status checks to force a stale write.
@@ -236,7 +238,7 @@ def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
         world.store.put_if_version = lose_reply
         assert world.advance(producer)
         world.store.put_if_version = put
-        # An automatic replay cannot turn the build's own record into a successful write.
+        # On replay the claim cannot tell us whether the first attempt already submitted jobs.
         assert world.plan_step_run(producer, producer.steps[0], "plan", plan_step) == "hard_failed"
         assert not writers([producer])
     else:
@@ -255,6 +257,7 @@ def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
         while not any(world.made("core", key, f) for f in all_folders):
             assert world.advance(producer)
     if stop == "hard-failure":
+        # Both roots must predate the failure by more than SHARED_AFTER to share it.
         world.now += SHARED_AFTER + 1
         world.broken.add(("core", Folder(matrix[0], steps[0])))
         world.play(producer)
@@ -269,7 +272,8 @@ def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
 
     def after_read(project, owner):
         world.producer_finished = finished
-        # The first build has already read the old manifests and producer tag.
+        # Planning reads manifests before competing. The status lookup comes between
+        # reading the claim and replacing it, so either observation can now go stale.
         if stop == "finished":
             world.play(producer)
         else:
@@ -298,6 +302,7 @@ def test_stopped_producer_leaves_only_unfinished_work(worlds, shape, stop):
         assert world.play(first).state == "passed"
         compiled = [c.folder for c in world.compiled if c.build is second]
         assert sorted(compiled) == sorted(all_folders - done)
+    # A root started after the failure can retry the folders both waiters had to leave.
     fresh = world.build("core")
     assert fresh.state == "passed"
     assert bool(writers([fresh])) == (stop == "hard-failure")
@@ -311,11 +316,12 @@ def test_same_commit_different_keys_progress_independently(worlds, shape, choice
     #
     # 1. Choose distinct dependency keys at the same project commit.
     # 2. Submit the second matrix before the first producer runs a job.
-    # 3. Check that each build consumed its own inputs and only one recorded a failure.
+    # 3. Trace downloads to the child builds to catch reuse across distinct keys.
 
     # 1. choose distinct dependency keys
     world = worlds({"app": ("core",), "core": ()}, *shape)
     world.commit("core", "other")
+    # A forced rebuild includes the plan ID in core's key even without a ref change.
     env = {"SNAPSHOT_REFS": "core=other"} if choice == "override" else {"SNAPSHOT_REBUILD": "all"}
     first = world.start("app", "master", None, {})
     second = world.start("app", "master", first.commit, env)
@@ -325,6 +331,7 @@ def test_same_commit_different_keys_progress_independently(worlds, shape, choice
         assert world.advance(b)
         assert world.next_step(b)["trigger"] == "core"
         assert world.advance(b)
+        # This continuation can submit a matrix, so it must not be replayable after takeover.
         assert world.next_step(b)["retry"]["manual"] is False
         assert world.advance(b) and writers([b])
         claim = layout.producer("", "app", world.plan(b).projects["app"].key)
@@ -336,7 +343,7 @@ def test_same_commit_different_keys_progress_independently(worlds, shape, choice
     world.broken.clear()
     assert world.play(second).state == "passed"
 
-    # 3. check inputs and failures
+    # 3. trace downloads to the child builds
     assert world.plan(first).projects["core"].key != world.plan(second).projects["core"].key
     for b in (first, second):
         assert {d.made_by for d in world.downloads if d.build is b} == {b.children[0].id}
@@ -366,6 +373,8 @@ def test_a_root_resumes_its_pinned_plan_after_waiting_for_a_child(worlds, shape)
     assert world.advance(root)
     waiting, helper = start_wait(world, root, child)
     world.play(child)
+    # Moving app tests latest-file publication. Moving core exposes a fresh dependency
+    # lookup even if the waiter keeps its original app checkout.
     world.commit("app")
     world.commit("core")
     newer = world.build("app")
