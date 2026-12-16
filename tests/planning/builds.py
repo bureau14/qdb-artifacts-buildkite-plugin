@@ -16,8 +16,8 @@ An ordinary build starts with the runner's plan and last steps. A helper has onl
 ``World.advance`` runs one ready job. A test can suspend a trigger between ``start_child``
 and ``finish_child`` to choose when other builds run. The test supplies the queue order.
 The plan step, its continuations and the last step use the plugin's own decisions over
-an ``Edge`` of the fakes. A command step is
-a simulated job of the plugin, through the library's own functions: it reads its options
+an ``Edge`` of the fakes. For a command step the simulator calls the plugin's library:
+it reads its options
 (``options.options_of``), finds the steps each download entry takes (``resolve.entry_steps``),
 compiles and captures its files when it uploads (``upload.capture_step``), and promotes
 after a passed command (``promote.promote_folder``), unless its upload found the folder
@@ -383,7 +383,8 @@ FAILED = ("hard_failed", "broken")
 
 
 def initial_steps(wait_for: str | None) -> list[dict]:
-    # A helper has its own arrival time but queues behind another build's last step.
+    # The real runner puts the producer's last step in this group. The simulator
+    # records the helper's group but leaves the order of those jobs to the test.
     if wait_for:
         return [{"key": "wait", "concurrency_group": f"snapshot/finish/{wait_for}"}]
     return [dict(PLAN_STEP), dict(LAST_STEP)]
