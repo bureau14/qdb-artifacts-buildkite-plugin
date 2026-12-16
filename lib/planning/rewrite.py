@@ -172,7 +172,8 @@ def with_steps(listed: Sequence[Any], steps: Sequence[Step], f: Callable[[Step],
 
 def without_manual_retry(step: Mapping[str, Any]) -> dict:
     """Prevent manual replay of a writer after another build takes over its key."""
-    # Replacing the whole retry block would discard automatic retries for agent failures.
+    # A command step can omit retry or give a map of manual and automatic rules.
+    # Copy it so other steps that inherit the same map keep their own retry policy.
     retry = {**step.get("retry", {}), "manual": False}
     return {**step, "retry": retry}
 
