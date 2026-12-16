@@ -333,6 +333,9 @@ def failed_steps(r: Record) -> list[str]:
 
 def failure_lines(plan: Plan, r: Record, records: Mapping[str, Record]) -> list[str]:
     """Follow causes to the original failures and show each record once."""
+    # Each record lists its causes at its own depth. Each cause adds one level for the
+    # failed build and another for its record. Mark the key before descending so that
+    # two paths to the same dependency expand its failures only on the first visit.
     lines: list[str] = []
     shown = {r.key}
 
