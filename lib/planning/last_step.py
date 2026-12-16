@@ -1,8 +1,8 @@
 """The last step of a build with a plan step: record what failed.
 
-After every other step ends, only a build that submitted its pipeline can record a failed
-promotion. The record and the page list folders whose jobs did not pass and whose manifests
-still show no promotion. A waiting build leaves the producer's results alone.
+The plan step sets ``built`` before uploading jobs. If it stops between the two, a
+promotion can have an empty outcome. The last step records unfinished promotions too,
+but only a hard failure can stop another plan from trying the same folder.
 """
 
 from __future__ import annotations

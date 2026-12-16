@@ -3,6 +3,7 @@
 import pytest
 import yaml
 from builds import PLUGIN_COMMIT, SHAPED, artifacts_options, build_step, folders
+from fakes import BuildAgent
 
 from lib import ArtifactsError, layout
 from lib.codec import decoded, encoded
@@ -182,6 +183,32 @@ def test_an_early_helper_exit_does_not_release_a_live_producer(worlds, early):
     assert len(world.agents.uploads[waiter.id]) == 1
     assert waiter.children == [helper] and not writers([waiter])
     assert not world.records()
+
+
+def test_an_interrupted_submission_is_not_a_shared_hard_failure(worlds, monkeypatch):
+    """Stop the plan after it sets its outcome but before the agent receives any jobs."""
+    world = worlds({"core": ()})
+    producer, other = (world.start("core", "master", None, {}) for _ in range(2))
+
+    def interrupt(agent, document):
+        raise SystemExit
+
+    # A process exit bypasses the plan step's error handler.
+    with monkeypatch.context() as patch:
+        patch.setattr(BuildAgent, "pipeline_upload", interrupt)
+        with pytest.raises(SystemExit):
+            world.advance(producer)
+    assert world.agents.meta_data[producer.id]["snapshot-outcome"] == "built"
+    assert not world.agents.uploads[producer.id]
+    world.record_outcome(producer, producer.steps[0], "hard_failed")
+
+    # Even a recent record of unfinished promotions cannot stop another root.
+    world.now += SHARED_AFTER + 1
+    assert world.play(producer).state == "failed"
+    (record,) = world.records()
+    assert record.failed and all(f.outcome == "" for f in record.failed)
+    assert world.play(other).state == "passed"
+    assert writers([other])
 
 
 @pytest.mark.parametrize("stop", ["lost-reply", "canceled", "partial", "hard-failure", "finished"])
