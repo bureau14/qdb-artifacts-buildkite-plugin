@@ -54,17 +54,17 @@ dependency, pin and release line. Read the README's sections "The bucket" and
 - The plugin and the runner state the same rules in two places, and a change to
   one changes the other:
 
-  | Rule                                                 | Here                                                                    | In the runner (`qdb_pipeline/`)                            |
-  | ---------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------- |
-  | the file that a commit's pipeline comes from         | `PIPELINE_YML`, `PIPELINE_PY`, `RUNNER_SHAPE`, `lib/planning/places.py` | `REPOSITORY_FILE`, `OWN_GENERATOR`, `SHAPE`, `decision.py` |
-  | a plugin key names this plugin                       | `is_plugin_key`, `lib/planning/pipeline.py`                             | `names_plugin`, `artifacts_plugin.py`                      |
-  | the name of an option key                            | `as_agent_names`, `lib/options.py`                                      | `option_name`, `artifacts_plugin.py`                       |
-  | the form of a step id                                | `STEP_ID`, `lib/layout.py`                                              | `STEP_ID`, `templates.py`                                  |
-  | the options of the plan step and the last step       | `plan` and `last_step`, `lib/options.py`                                | `plan_steps.py`                                            |
-  | the time a build began, as meta-data                 | `ARRIVED`, `lib/planning/edge.py`, which reads it                       | `ARRIVED`, `runner.py`, which sets it                      |
-  | the meta-data that says how the plan step ended      | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets             | the last step's command, `plan_steps.py`, which tests it   |
-  | the priority and timeout of planning steps           | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py`            | `plan_steps.py`                                            |
-  | `SNAPSHOT_WAIT_FOR` and `snapshot/finish/<build id>` | `wait_pipeline` and `dispatch` in `lib/planning/`                       | the runner advertises `snapshot-wait-group`                |
+  | Rule                                                            | Here                                                                    | In the runner (`qdb_pipeline/`)                            |
+  | --------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------- |
+  | the file that a commit's pipeline comes from                    | `PIPELINE_YML`, `PIPELINE_PY`, `RUNNER_SHAPE`, `lib/planning/places.py` | `REPOSITORY_FILE`, `OWN_GENERATOR`, `SHAPE`, `decision.py` |
+  | a plugin key names this plugin                                  | `is_plugin_key`, `lib/planning/pipeline.py`                             | `names_plugin`, `artifacts_plugin.py`                      |
+  | the name of an option key                                       | `as_agent_names`, `lib/options.py`                                      | `option_name`, `artifacts_plugin.py`                       |
+  | the form of a step id                                           | `STEP_ID`, `lib/layout.py`                                              | `STEP_ID`, `templates.py`                                  |
+  | the options of the plan step and the last step                  | `plan` and `last_step`, `lib/options.py`                                | `plan_steps.py`                                            |
+  | the time a build began, as meta-data                            | `ARRIVED`, `lib/planning/edge.py`, which reads it                       | `ARRIVED`, `runner.py`, which sets it                      |
+  | the meta-data that says how the plan step ended                 | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets             | the last step's command, `plan_steps.py`, which tests it   |
+  | the priority and timeout of planning steps                      | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py`            | `plan_steps.py`                                            |
+  | the last step's concurrency group, `snapshot/finish/<build id>` | `wait_pipeline` passes the build id in `SNAPSHOT_WAIT_FOR`              | the runner advertises the group in `snapshot-wait-group`   |
 
 - `lib/planning/buildkite.py` looks for two commands in Buildkite's
   configuration of a pipeline: `OWN_GENERATOR` and `LIBRARY_GENERATOR`. The
