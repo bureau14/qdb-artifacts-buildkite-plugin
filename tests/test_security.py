@@ -143,7 +143,7 @@ class TokenParameter:
 
 
 def api(answers: dict, received: list):
-    """Serve successive responses for each resource and record requests below redirect handling."""
+    """Stand in for urllib3 so the test sees the host, token and redirect flag on each GET."""
     replies = {path: iter(sequence) for path, sequence in answers.items()}
 
     def request(method, address, *, headers, redirect, **kwargs):
@@ -196,7 +196,8 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
     # The API can echo the token in an invalid response.
     #
     # 1. Give both readers the same credential source and intercept the HTTP requests.
-    # 2. Check the producer decision, pipeline lookup and all the places a secret could appear.
+    # 2. Drive both a contested claim and a dependency lookup. Even an error must keep
+    #    the token out of logs, annotations, uploads and stored objects.
 
     # 1. give both readers a credential source
     received = []
@@ -234,7 +235,7 @@ def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_sour
     }
     monkeypatch.setattr(buildkite.HTTP, "request", api(replies, received))
 
-    # 2. check the producer decision and pipeline lookup
+    # 2. drive both a contested claim and a dependency lookup
     before = race.store.objects.copy()
     assert race.advance(child)
     claim = layout.producer("", "core", race.plan(parent).projects["core"].key)
