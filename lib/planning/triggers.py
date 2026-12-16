@@ -116,8 +116,9 @@ def wait_pipeline(
             f"{job.project} build {producer.number} is still producing the snapshot"
         )
     # A new build gets a fresh queue time. Another job here could precede the producer.
-    # The runner at the waiter's commit checks the trigger and SNAPSHOT_WAIT_FOR before
-    # planning. It queues a single no-op in the producer's last step group instead.
+    # The waiter's commit supplies qdb-cicd-tools. Its qdb_pipeline.run must check the
+    # trigger and SNAPSHOT_WAIT_FOR before generating the pipeline and queue just one
+    # no-op in the group of the producer's last step.
     trigger = {
         "key": f"{WAIT_PREFIX}for-{producer.id}",
         "label": f"Wait for {job.project} build {producer.number}",
