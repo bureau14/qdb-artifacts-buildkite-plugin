@@ -105,7 +105,9 @@ def second_run_pipeline(
     return {"steps": [*triggers, second_run]}
 
 
-def wait_pipeline(job: Job, producer: Build, commit: str, plugin_commit: str, path: str) -> dict:
+def wait_pipeline(
+    job: Job, producer: Build, waiter_commit: str, plugin_commit: str, path: str
+) -> dict:
     """Start a helper and resume planning when it ends. Refuse a second wait for the same build."""
     resume_key = f"{WAIT_PREFIX}{producer.id}"
     # A failed or early helper must not start an endless series of helpers.
@@ -121,7 +123,7 @@ def wait_pipeline(job: Job, producer: Build, commit: str, plugin_commit: str, pa
         "soft_fail": True,
         "build": {
             "branch": job.branch,
-            "commit": commit,
+            "commit": waiter_commit,
             "env": {"SNAPSHOT_WAIT_FOR": producer.id},
         },
     }

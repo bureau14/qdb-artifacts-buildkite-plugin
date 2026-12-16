@@ -105,7 +105,10 @@ def walked_refs(ref: str, strict: bool) -> tuple[str, ...]:
 def named_key(store, where: str) -> str | None:
     """The key a latest file names; None when there is no such file."""
     found = store.get_version(where)
-    return None if found is None else found[0].decode("utf-8").strip()
+    if found is None:
+        return None
+    body, _etag = found
+    return body.decode("utf-8").strip()
 
 
 def made_step(
@@ -292,7 +295,8 @@ def resolve_dependency_keys(cfg: StoreConfig, resolved: ResolvedStep) -> dict[st
     # Only a present document can tell the caller that a snapshot has no dependencies.
     if found is None:
         raise ArtifactsError(f"Missing snapshot metadata at {key_path}")
-    document = decoded(KeyJson, found[0])
+    body, _etag = found
+    document = decoded(KeyJson, body)
     by_project: dict[str, list[Key]] = {}
     for project, key in document.deps:
         by_project.setdefault(project, []).append(Key(key))
