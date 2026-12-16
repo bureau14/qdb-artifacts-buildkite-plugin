@@ -164,6 +164,8 @@ def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
     # 2. leave a live producer in place
     if observed is not None:
         producer = competing_build(observed, origin.build.id)
+        # A confirmed pass, failure or cancellation permits a claim. Promotions and
+        # shared failures still decide whether the winner has any work to submit.
         finished = edge.producer_finished(origin.project, producer)
         if waiting := producer_to_wait_for(producer, finished=finished):
             return waiting
@@ -171,7 +173,8 @@ def claim_or_wait(edge: Edge, origin: Origin) -> Build | None:
     # 3. compete for that version
     if write_producer(edge, origin, etag=observed[1] if observed else None):
         return None
-    # The winner can differ from the build whose status we just checked.
+    # We lost this attempt even if the winner has already finished. The continuation
+    # checks its results before trying a new claim, rather than looping on this agent.
     return competing_build(read_producer(edge, origin), origin.build.id)
 
 
