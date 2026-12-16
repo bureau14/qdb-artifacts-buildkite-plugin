@@ -1,14 +1,14 @@
 """Decide whether to reuse a snapshot, wait for another build or submit jobs.
 
-1. Check the generated pipeline and the requested folders. Only a root's initial run makes
-   a plan. Dependencies and continuations read that plan from the root build.
-2. Publish eligible latest files and reuse a complete request. A shared hard failure can
-   stop the build only for folders it still needs.
-3. Check the dependencies of the remaining steps. Only the first run can start missing
-   builds, and a failure in this plan takes precedence over another trigger.
-4. Claim the project's full key before submitting a pipeline with promotions. A contender
-   starts a helper and resumes at the first decision when the helper ends.
-5. Check promotions, failures and inputs again after winning. Submit only remaining work.
+- Check the generated pipeline and the requested folders. Only a root's initial run makes
+  a plan. Dependencies and continuations read that plan from the root build.
+- Publish eligible latest files and reuse a complete request. A shared hard failure can
+  stop the build only for folders it still needs.
+- Check the dependencies of the remaining steps. Only the first run can start missing
+  builds, and a failure in this plan takes precedence over another trigger.
+- Claim the project's full key before submitting a pipeline with promotions. A contender
+  starts a helper and resumes at the first decision when the helper ends.
+- Check promotions, failures and inputs again after winning. Submit only remaining work.
 """
 
 from __future__ import annotations
