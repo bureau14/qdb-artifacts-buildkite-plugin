@@ -1,5 +1,5 @@
-"""What Buildkite's REST API says about a pipeline: its repository, and whether its
-configuration runs ``.buildkite/pipeline.py``.
+"""What Buildkite's REST API says about a pipeline: its repository, and which generators its
+configuration runs.
 
 One GET per pipeline, with the token as a bearer (scope ``read_pipelines``). An answer 429 or
 5xx, and no answer at all, are tried again; a 404 names the project; an error is never read
@@ -22,8 +22,11 @@ API = "https://api.buildkite.com"
 ATTEMPTS = 5
 TIMEOUT = 30.0
 
-# How the configuration of every generated pipeline runs its generator.
-GENERATOR_LINE = ".buildkite/pipeline.py | buildkite-agent pipeline upload"
+# How the configuration of a generated pipeline runs a generator: the pipeline.py of the
+# commit's own, and the one of the runner's library for a commit that has a pipeline.yml in
+# its place. The first step of such a pipeline holds both commands, or the first alone.
+OWN_GENERATOR = ".buildkite/pipeline.py | buildkite-agent pipeline upload"
+LIBRARY_GENERATOR = ".buildkite/tools/pipeline.py | buildkite-agent pipeline upload"
 
 HTTP = urllib3.PoolManager()
 
@@ -34,8 +37,13 @@ class PipelineNotFound(ArtifactsError):
 
 @dataclass(frozen=True)
 class PipelineFacts:
+    """``runs_pipeline_py``: the configuration runs the ``pipeline.py`` of a commit that has
+    one. ``runs_pipeline_yml``: it runs the library's generator on the ``pipeline.yml`` of a
+    commit that has no ``pipeline.py``."""
+
     repository: str
     runs_pipeline_py: bool
+    runs_pipeline_yml: bool
 
 
 def https_repository(repository: str) -> str:
@@ -83,7 +91,9 @@ def fetch_pipeline(slug: str, organisation: str, token: str) -> PipelineFacts:
     if status != 200:
         raise ArtifactsError(f"pipeline {slug}: Buildkite answered {status}")
     answer = json.loads(body)
+    configuration = answer["configuration"] or ""
     return PipelineFacts(
         https_repository(answer["repository"]),
-        GENERATOR_LINE in (answer["configuration"] or ""),
+        OWN_GENERATOR in configuration,
+        LIBRARY_GENERATOR in configuration,
     )

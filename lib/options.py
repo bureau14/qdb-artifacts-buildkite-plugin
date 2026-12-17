@@ -173,9 +173,10 @@ def step_id_problem(value: str | None, platform: str, act: str) -> str | None:
     ``platform``, as the rest of a sentence that begins with the step; None when it can."""
     if not value:
         return (
-            f"{act} {platform} and names no step id. Its template writes step_id in place of key, "
-            "with the .buildkite/tools of that change (merge master); a pipeline without "
-            "pipeline.py writes step: <id> beside upload."
+            f"{act} {platform} and names no step id. Its step in pipeline.yml, or its template, "
+            "writes step_id in place of key, with the .buildkite/tools of that change (merge "
+            "master); a pipeline that the runner does not generate writes step: <id> beside "
+            "upload."
         )
     if not is_step_id(value):
         return f"{act} {platform} as {value}, which is not a step id. {STEP_ID_RULE}"

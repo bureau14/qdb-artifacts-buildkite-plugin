@@ -129,9 +129,17 @@ def test_no_archive_member_is_written_outside_the_output_directory(
 # The Buildkite API token
 # ---------------------------------------------------------------------------
 
-RUNS_PIPELINE_PY = (
-    "steps:\n  - command: python3 .buildkite/pipeline.py | buildkite-agent pipeline upload\n"
-)
+# The first step of a generated pipeline, as Buildkite's configuration holds it: it runs the
+# pipeline.py of a commit that has one, and the library's for a commit with a pipeline.yml.
+FIRST_STEP = """\
+steps:
+  - command: |
+      if [ -f .buildkite/pipeline.py ]; then
+        python3 .buildkite/pipeline.py | buildkite-agent pipeline upload
+      else
+        python3 .buildkite/tools/pipeline.py | buildkite-agent pipeline upload
+      fi
+"""
 
 
 class TokenParameter:
@@ -152,7 +160,7 @@ def api(answers: tuple, received: list):
         slug = address.rsplit("/", 1)[-1]
         status = 200 if slug != "core" else next(core, answers[-1])
         body = (
-            {"repository": url(slug), "configuration": RUNS_PIPELINE_PY}
+            {"repository": url(slug), "configuration": FIRST_STEP}
             if status == 200
             else {"message": "no"}
         )

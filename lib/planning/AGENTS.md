@@ -106,15 +106,24 @@ the package's docstring and no code.
   falls back to neither master nor main. A repository of the tree that lacks
   the tag fails the plan before anything is built. A pin still wins over the
   tag.
-- A project can be part of a snapshot only when Buildkite runs its
-  `.buildkite/pipeline.py` into a pipeline upload, that file hands its pipeline
-  to the runner, and its templates take no latest successful build. Without the
-  first two the started build would get no plan step. Without the third its
+- A project can be part of a snapshot only when the runner generates the
+  pipeline of its commit and its templates take no latest successful build. The
+  runner generates it from the commit's `.buildkite/pipeline.py`, when that
+  file hands its pipeline to the runner, and for a commit without a
+  `pipeline.py` from its `.buildkite/pipeline.yml`, each when Buildkite's
+  configuration runs that generator into a pipeline upload. Without the first
+  condition the started build would get no plan step. Without the second its
   pipeline would hold a download for which the plan has no key, because the
   plan reads the keys of latest successful downloads for the root build only.
   The plan fails before anything is built, and its message names both ways
   out: the project comes to meet the condition, or the dependent takes it with
   `latest: true`.
+- Buildkite's configuration of a pipeline holds for every commit, and the
+  commit decides which generator its build runs: its own `pipeline.py` when it
+  has one. The plan therefore reads both, the commands of the configuration
+  (`buildkite.py`) and the files of the commit (`places.py`). A
+  `.buildkite/pipeline.yml` is a template as any other, so the declaration of
+  such a commit is read from it.
 - A latest successful download is not planned and never built, but its keys are
   in the build's key. The plan step reads them from the latest files once, and
   the plan holds them, so the second run and every job take the same keys and

@@ -5,10 +5,10 @@ S3-compatible object store. A step uploads its files, a promote makes an upload
 official, and a step of the same pipeline or of another one downloads them. The
 plugin also plans snapshot dependencies. Before the jobs of a build run, its
 plan step fixes the build of every other pipeline that they download from, and
-starts the builds that are missing. The plugin generates no pipeline. A
-repository's `.buildkite/pipeline.py` does that with the runner,
-`qdb_pipeline.run` of the repository qdb-cicd-tools, and the runner prints the
-plan step and the last step that this plugin runs.
+starts the builds that are missing. The plugin generates no pipeline. The
+runner does that, `qdb_pipeline` of the repository qdb-cicd-tools, from a
+repository's `.buildkite/pipeline.yml` or with its `.buildkite/pipeline.py`, and
+it prints the plan step and the last step that this plugin runs.
 
 `README.md` is the reference for a person who writes a pipeline. These files are
 for a person who changes the plugin, and they use the README's words without
@@ -54,16 +54,21 @@ dependency, pin and release line. Read the README's sections "The bucket" and
 - The plugin and the runner state the same rules in two places, and a change to
   one changes the other:
 
-  | Rule                                                             | Here                                                         | In the runner (`qdb_pipeline/`)                          |
-  | ---------------------------------------------------------------- | ------------------------------------------------------------ | -------------------------------------------------------- |
-  | a `pipeline.py` hands its pipeline to the runner                 | `RUNNER_SHAPE`, `lib/planning/places.py`                     | `SHAPE`, `decision.py`                                   |
-  | a plugin key names this plugin                                   | `is_plugin_key`, `lib/planning/pipeline.py`                  | `names_plugin`, `artifacts_plugin.py`                    |
-  | the name of an option key                                        | `as_agent_names`, `lib/options.py`                           | `option_name`, `artifacts_plugin.py`                     |
-  | the form of a step id                                            | `STEP_ID`, `lib/layout.py`                                   | `STEP_ID`, `templates.py`                                |
-  | the options of the plan step and the last step                   | `plan` and `last_step`, `lib/options.py`                     | `plan_steps.py`                                          |
-  | the time a build began, as meta-data                             | `ARRIVED`, `lib/planning/edge.py`, which reads it            | `ARRIVED`, `runner.py`, which sets it                    |
-  | the meta-data that says how the plan step ended                  | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets  | the last step's command, `plan_steps.py`, which tests it |
-  | the priority and the timeout of the plan step and its second run | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py` | `plan_steps.py`                                          |
+  | Rule                                                             | Here                                                                    | In the runner (`qdb_pipeline/`)                            |
+  | ---------------------------------------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------- |
+  | the file that a commit's pipeline comes from                     | `PIPELINE_YML`, `PIPELINE_PY`, `RUNNER_SHAPE`, `lib/planning/places.py` | `REPOSITORY_FILE`, `OWN_GENERATOR`, `SHAPE`, `decision.py` |
+  | a plugin key names this plugin                                   | `is_plugin_key`, `lib/planning/pipeline.py`                             | `names_plugin`, `artifacts_plugin.py`                      |
+  | the name of an option key                                        | `as_agent_names`, `lib/options.py`                                      | `option_name`, `artifacts_plugin.py`                       |
+  | the form of a step id                                            | `STEP_ID`, `lib/layout.py`                                              | `STEP_ID`, `templates.py`                                  |
+  | the options of the plan step and the last step                   | `plan` and `last_step`, `lib/options.py`                                | `plan_steps.py`                                            |
+  | the time a build began, as meta-data                             | `ARRIVED`, `lib/planning/edge.py`, which reads it                       | `ARRIVED`, `runner.py`, which sets it                      |
+  | the meta-data that says how the plan step ended                  | `OUTCOME`, `lib/planning/edge.py`, which the plan step sets             | the last step's command, `plan_steps.py`, which tests it   |
+  | the priority and the timeout of the plan step and its second run | `PRIORITY` and `TIMEOUT_MINUTES`, `lib/planning/triggers.py`            | `plan_steps.py`                                            |
+
+- `lib/planning/buildkite.py` looks for two commands in Buildkite's
+  configuration of a pipeline: `OWN_GENERATOR` and `LIBRARY_GENERATOR`. The
+  first step of every generated pipeline holds them, and a change to the
+  commands of that step changes the two constants.
 
 **Why**:
 
