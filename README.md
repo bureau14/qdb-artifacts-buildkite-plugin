@@ -504,6 +504,7 @@ Fix the cause and **start a fresh root build**. It reuses folders already promot
 ### Limits
 
 - Turn off [Cancel Running Intermediate Builds](https://buildkite.com/docs/pipelines/configure/canceling-builds#cancel-running-intermediate-builds) on every pipeline that participates in snapshot dependencies. Otherwise, a newer build on the same branch can cancel a producer that another build still needs.
+- Keep manual approvals out of snapshot producers. A [`block` or `input` step](https://buildkite.com/docs/pipelines/configure/workflows/controlling-concurrency#troubleshooting-and-using-concurrency-group-with-block-slash-input-steps) can keep the producer's last step out of the queue. The helper can then finish early. If the producer is still blocked and the requested files are missing, the waiting build fails rather than starting a second matrix.
 - The plan step, its continuations and the last step name no agents, so they run on the default queue.
 - A build of only part of its pipeline (picked by `QDB_PIPELINE_FILTER`, or by its build message) runs without the plan step; what its downloads of another project take is decided when each job runs.
 - A branch of one name is taken to have left the same release line in every repository that has it. Where it did not, a build started for a dependency may write latest files that its branch's own build would not, until that build runs.
