@@ -77,9 +77,9 @@ class Promote:
 
 @dataclass(frozen=True)
 class Options:
-    """``step`` is the step id of a step that uploads or promotes; ``key`` the build's key,
-    written by the plan step. ``plan``, ``plan_again`` and ``last_step`` mark the plan step,
-    its second run and the last step; the first two name the generated pipeline."""
+    """The step id identifies an upload or promotion. The plan supplies the build's key.
+    ``plan`` and ``plan_again`` name the generated pipeline for the first run and for each
+    continuation after dependencies or a producer wait. ``last_step`` marks the final job."""
 
     step: str | None = None
     key: str | None = None

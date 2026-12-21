@@ -1,31 +1,14 @@
-"""The plan step and its second run: what a build does, decided in order.
+"""Decide whether to reuse a snapshot, wait for another build or submit jobs.
 
-The plan step runs after its command put the generated pipeline in the checkout. First the
-build learns what it is (``own_build``):
-
-1. The command failed: fail, without a record.
-2. The generated pipeline breaks the rule of its templates: fail.
-3. A root build asks git whether its name is a branch or a tag, reads the keys of its latest
-   successful downloads, makes the plan and stores it. A build started for a dependency has
-   its plan from the start. The page shows the plan.
-4. ``key.json`` of the build's key is created. A step id no template writes, a download that
-   would take nothing, or a folder asked for that the pipeline does not promote: fail.
-
-Then it decides:
-
-5. The latest files of the folders made at the key name that key, when git names the build's
-   commit as its ref's. The pipeline promotes something and every folder asked for is made:
-   nothing is built; done.
-6. Another build of the key failed on the folders wanted since the root build began: fail.
-7. A dependency that lacks a folder the kept steps take failed earlier under this plan: fail.
-8. Some dependency lacks a folder: upload a trigger step for each, and the step of the second
-   run; done.
-9. Upload the pipeline with every key written into it.
-
-The second run, once the started builds ended, repeats 1 to 4 with the stored plan. A
-dependency that still lacks a folder fails it, with the cause; else it goes on at 9. A
-failure of 1, 2, 4, 6 or 7 is recorded when the build has a key. A failed step sets the outcome
-``failed``, which tells the last step that nothing was built.
+- Check the generated pipeline and the requested folders. Only a root's initial run makes
+  a plan. Dependencies and continuations read that plan from the root build.
+- Publish eligible latest files and reuse a complete request. A shared hard failure can
+  stop the build only for folders it still needs.
+- Check the dependencies of the remaining steps. Only the first run can start missing
+  builds, and a failure in this plan takes precedence over another trigger.
+- Claim the project's full key before submitting a pipeline with promotions. A contender
+  starts a helper and resumes at the first decision when the helper ends.
+- Check promotions, failures and inputs again after winning. Submit only remaining work.
 """
 
 from __future__ import annotations
@@ -58,6 +41,7 @@ from .edge import (
     PROMOTES,
     REUSED,
     Edge,
+    claim_or_wait,
     made_only,
     manifests_at,
     promotes_value,
@@ -67,7 +51,7 @@ from .edge import (
     stored_records,
 )
 from .failing import Refusal, run_step
-from .own_build import OwnBuild, own_build
+from .own_build import OwnBuild, own_build, refreshed_build
 from .pipeline import DocumentError, dependencies, promotions, taken_folders
 from .plan import Plan
 from .records import (
@@ -81,7 +65,7 @@ from .records import (
 )
 from .rewrite import Rewrite, planned, replaced
 from .templates import declared_path
-from .triggers import second_run_pipeline
+from .triggers import WAIT_GROUP, second_run_pipeline, wait_pipeline
 
 # One annotation per context: a retried step replaces its own.
 STEP_CONTEXT = "snapshot"
@@ -248,20 +232,120 @@ def upload_pipeline(job: Job, edge: Edge, own: OwnBuild) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The two runs
+# The initial run and its continuations
 # ---------------------------------------------------------------------------
 
 
-def first_run(job: Job, edge: Edge, path: str) -> None:
-    stored = stored_plan(job, edge) if is_started_for_dependency(job) else None
-    own = own_build(job, edge, path, stored)
-    point_latest_files(job, edge, own)
-    wanted = own.needs - frozenset(own.made)
-    if own.promotes and not wanted:
+def unpublished_folders(own: OwnBuild, published: frozenset[Folder]) -> OwnBuild:
+    return replace(own, made={f: m for f, m in own.made.items() if f not in published})
+
+
+def remaining_request(own: OwnBuild) -> frozenset[Folder] | None:
+    """Return missing requested folders, or None if the build can reuse its results."""
+    wanted = own.needs.difference(own.made)
+    # An upload-only pipeline has an empty request but still needs to run.
+    return None if own.promotes and not wanted else wanted
+
+
+def publish_and_reuse(
+    job: Job, edge: Edge, own: OwnBuild, *, published: frozenset[Folder] = frozenset()
+) -> bool:
+    """Publish eligible folders and report reuse. Fail on a shared hard failure."""
+    # Promotions take precedence over failure records for the same folders.
+    #
+    # 1. Point eligible latest files even when this build will run no jobs.
+    # 2. Finish a fulfilled request even if the pipeline could produce more folders.
+    # 3. Check failures only for the remaining request.
+
+    # 1. point eligible latest files
+    point_latest_files(job, edge, unpublished_folders(own, published))
+
+    # 2. finish a fulfilled request
+    wanted = remaining_request(own)
+    if wanted is None:
         reuse(job, edge, own)
-        return
+        return True
+
+    # 3. check failures
     check_shared(job, edge, own, wanted)
-    causes = lacking(edge, own.plan, own.takes)
+    return False
+
+
+def dispatch(job: Job, edge: Edge, own: OwnBuild, path: str) -> None:
+    """Submit a ready pipeline once or arrange a check after the producer's last step."""
+    # A build competes for its key only once its inputs are ready.
+    #
+    # 1. Leave pipelines without promotions outside the competition.
+    # 2. Let another producer finish without holding this agent.
+    # 3. Check results again under the claim. A predecessor could have finished since our read.
+    # 4. Submit the remaining work with its fixed downloads.
+
+    # 1. leave pipelines without promotions outside
+    if not own.promotes:
+        return upload_pipeline(job, edge, own)
+
+    # 2. let another producer finish
+    producer = claim_or_wait(edge, own.origin)
+    if producer is not None:
+        # Only runners that handle wait-only triggers may advertise a last step group.
+        # Check the waiter too: its checkout supplies the runner that starts the helper.
+        for build in (job.build, producer):
+            group = edge.agent.meta_data_get(WAIT_GROUP, build.id, default="")
+            if group != f"snapshot/finish/{build.id}":
+                raise ArtifactsError(
+                    f"cannot wait for {job.project} build {producer.number}: "
+                    f"build {build.number} lacks a matching {WAIT_GROUP}"
+                )
+        document = wait_pipeline(
+            job, producer, edge.checkout.head_commit(), edge.plugin_commit(), path
+        )
+        edge.log(f"waiting for {job.project} build {producer.number} at {own.origin.key}")
+        edge.agent.pipeline_upload(json.dumps(document, sort_keys=True))
+        return
+
+    # 3. check results again
+    found = manifests_at(edge, job.project, own.origin.key, own.promotes)
+    # A newly discovered promotion needs a current branch tip before publication.
+    fresh = refreshed_build(
+        found, own.generated, own.plan, own.origin, own.promotes, own.needs, named=None
+    )
+    # Avoid writing the same latest file twice while keeping all promotions for the rewrite.
+    if publish_and_reuse(job, edge, fresh, published=frozenset(own.made)):
+        return
+    if causes := lacking(edge, fresh.plan, fresh.takes):
+        fail_with_causes(job, edge, fresh, causes)
+
+    # 4. submit the remaining work
+    upload_pipeline(job, edge, fresh)
+
+
+def prepare_build(
+    job: Job, edge: Edge, path: str, stored: Plan | None
+) -> tuple[OwnBuild, list[Cause]] | None:
+    """Reuse a complete request or return the build and its missing dependencies."""
+    own = own_build(job, edge, path, stored)
+    # Reuse can make all the dependencies unnecessary.
+    if publish_and_reuse(job, edge, own):
+        return None
+    return own, lacking(edge, own.plan, own.takes)
+
+
+def first_run(job: Job, edge: Edge, path: str) -> None:
+    """Start missing dependencies or submit a ready build for its key."""
+    # Only the first run can trigger dependencies.
+    #
+    # 1. Prepare the request with a stored plan only for a dependency build.
+    # 2. Report failures in this plan before triggering any missing dependencies.
+    # 3. Compete for the key once all inputs are ready.
+
+    # 1. prepare the request
+    stored = stored_plan(job, edge) if is_started_for_dependency(job) else None
+    ready = prepare_build(job, edge, path, stored)
+    if ready is None:
+        return
+    own, causes = ready
+
+    # 2. report failures in this plan
     failed = [
         c for c in causes if failure_in_plan(stored_records(edge, c.project, c.key), own.plan.id)
     ]
@@ -270,15 +354,22 @@ def first_run(job: Job, edge: Edge, path: str) -> None:
     if causes:
         start_builds(job, edge, own.plan, {c.project: own.takes[c.project] for c in causes}, path)
         return
-    upload_pipeline(job, edge, own)
+
+    # 3. compete for the key
+    dispatch(job, edge, own, path)
 
 
 def second_run(job: Job, edge: Edge, path: str) -> None:
-    own = own_build(job, edge, path, stored_plan(job, edge))
-    causes = lacking(edge, own.plan, own.takes)
+    """Resume the stored plan and fail if any required dependency is still missing."""
+    # Even a root must keep its pinned refs and latest downloads across a wait.
+    ready = prepare_build(job, edge, path, stored_plan(job, edge))
+    if ready is None:
+        return
+    own, causes = ready
+    # Dependencies already had their chance to build before we could wait for a producer.
     if causes:
         fail_with_causes(job, edge, own, causes)
-    upload_pipeline(job, edge, own)
+    dispatch(job, edge, own, path)
 
 
 def run(job: Job, edge: Edge, decisions: Callable[[Job, Edge, str], None], path: str) -> int:

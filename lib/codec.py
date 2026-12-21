@@ -1,7 +1,7 @@
 """Dataclasses as canonical JSON, and back.
 
-Every document the plugin stores (a manifest, a plan, a failure record) is a frozen dataclass
-whose fields are the document's members, so neither direction is written by hand.
+A frozen dataclass defines the members of each manifest, plan, failure record and producer
+claim. The same fields drive encoding and decoding.
 """
 
 from __future__ import annotations

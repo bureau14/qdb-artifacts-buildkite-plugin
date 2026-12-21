@@ -1,9 +1,9 @@
 """The last step of a build with a plan step: record what failed.
 
-It runs after every other step. When the plan step uploaded the pipeline (outcome ``built``), the
-folders whose step did not pass and that are not made at the build's key go into one failure
-record, written once, and onto the page. A job retried later promotes its folder itself: the
-manifest decides, never the record.
+The plan step sets ``built`` before uploading jobs. If it stops between the two, a listed
+promotion may never have run. An empty outcome means the agent reported no result for
+that step. The last step records it as unfinished, not as a hard failure that another
+plan could share.
 """
 
 from __future__ import annotations

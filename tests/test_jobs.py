@@ -48,6 +48,7 @@ from lib.job import Build
 from lib.key import KeyJson, commit_of, encode_key_json, key_of
 from lib.layout import Folder
 from lib.manifest import Manifest, Promoted, Uploaded, captured
+from lib.objects import Store
 from lib.planning.plan import Plan, Planned, Root, encode_plan, keyed
 from lib.planning.records import Record
 
@@ -73,6 +74,32 @@ def made_up_key(*facts) -> str:
     """A key of the form of the plugin's, for a build the test only writes objects of."""
     digest = hashlib.sha512(" ".join(map(str, facts)).encode()).hexdigest()
     return f"{digest[:40]}-{digest[40:72]}"
+
+
+@pytest.mark.parametrize("contenders", [(2, 3), (3, 2)], ids=["second-first", "third-first"])
+def test_only_the_observed_producer_can_be_replaced(store, contenders):
+    """Check both arrival orders when two builds try to replace the same producer."""
+    # Both contenders read before either writes.
+    #
+    # 1. Only the first build can create the object.
+    # 2. Only the first replacement can use the tag they both read.
+
+    # 1. create the object
+    bucket = Store(store.s3, BUCKET)
+    key = made_up_key("claim", *contenders)
+    original, winner, stale = (
+        encoded(Build(build_id(n), n, build_url("widget", n))) for n in (1, *contenders)
+    )
+    assert bucket.get_version(key) is None
+    assert bucket.put_if_version(key, original, "application/json", etag=None)
+    assert not bucket.put_if_version(key, winner, "application/json", etag=None)
+
+    # 2. replace with the shared tag
+    first, second = bucket.get_version(key), bucket.get_version(key)
+    assert first == second and first[0] == original
+    assert bucket.put_if_version(key, winner, "application/json", etag=first[1])
+    assert not bucket.put_if_version(key, stale, "application/json", etag=second[1])
+    assert store.get(key) == winner
 
 
 def upload_and_promote(variant="linux", step="build", promotes=True, **upload) -> dict:

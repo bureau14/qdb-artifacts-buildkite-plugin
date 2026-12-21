@@ -11,6 +11,7 @@ import os
 import tarfile
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import zstandard
@@ -18,10 +19,10 @@ from builds import GRAPHS
 from fakes import url
 from world import TOKEN
 
-from lib import retry
+from lib import layout, retry
 from lib.extract import extract_local_archive
 from lib.planning import buildkite
-from lib.planning.edge import buildkite_pipelines
+from lib.planning.edge import buildkite_access
 
 # ---------------------------------------------------------------------------
 # Archive members that would leave the output directory
@@ -149,62 +150,126 @@ class TokenParameter:
         return {"Parameter": {"Value": TOKEN + "\n"}}
 
 
-def api(answers: tuple, received: list):
-    """Buildkite's API behind its transport: every pipeline's settings, and for ``core`` the
-    statuses ``answers`` in turn, the last one again for every later call. Each token it is
-    sent goes into ``received``."""
-    core = iter(answers)
+def api(answers: dict, received: list):
+    """Stand in for urllib3 so the test sees the host, token and redirect flag on each GET."""
+    replies = {path: iter(sequence) for path, sequence in answers.items()}
 
-    def http_get(address: str, token: str) -> tuple[int, bytes]:
-        received.append(token)
-        slug = address.rsplit("/", 1)[-1]
-        status = 200 if slug != "core" else next(core, answers[-1])
-        body = (
-            {"repository": url(slug), "configuration": FIRST_STEP}
-            if status == 200
-            else {"message": "no"}
-        )
-        return status, json.dumps(body).encode()
+    def request(method, address, *, headers, redirect, **kwargs):
+        assert method == "GET" and redirect is False
+        assert headers["Authorization"] == f"Bearer {TOKEN}"
+        prefix = "https://api.buildkite.com/v2/organizations/example/pipelines/"
+        assert address.startswith(prefix)
+        path = address.removeprefix(prefix)
+        received.append(path)
+        if path in replies:
+            status, body = next(replies[path])
+        else:
+            status, body = 200, {"repository": url(path), "configuration": FIRST_STEP}
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        return SimpleNamespace(status=status, data=data)
 
-    return http_get
+    return request
 
 
-# What Buildkite's API answers for one pipeline, call after call: the pipeline, a 404, a 401,
-# or a 503 that the next call repairs.
-ANSWERS = {"200": (200,), "404": (404,), "401": (401,), "503-then-200": (503, 200)}
+# Each case gives the status sequence, changes to a terminal answer and the expected
+# permission to replace the producer. None means that the reader must raise.
+ANSWERS = {
+    **{state: ((200,), {"state": state}, True) for state in ("passed", "failed", "canceled")},
+    **{
+        state: ((200,), {"state": state, "finished_at": None}, False)
+        for state in ("scheduled", "creating", "running", "canceling", "blocked")
+    },
+    "passed-but-blocked": ((200,), {"blocked": True}, False),
+    "unknown": ((200,), {"state": TOKEN}, None),
+    "wrong-project": ((200,), {"pipeline": {"slug": TOKEN}}, None),
+    "wrong-id": ((200,), {"id": TOKEN}, None),
+    "wrong-number": ((200,), {"number": 42}, None),
+    "boolean-number": ((200,), {"number": True}, None),
+    "bad-blocked": ((200,), {"blocked": "false"}, None),
+    "no-finish": ((200,), {"finished_at": None}, None),
+    "bad-time": ((200,), {"finished_at": TOKEN}, None),
+    "no-zone": ((200,), {"finished_at": "2026-01-01T12:00:00"}, None),
+    "malformed": ((200,), TOKEN.encode(), None),
+    "missing-fields": ((200,), b"{}", None),
+    "not-an-object": ((200,), b"[]", None),
+    **{str(status): ((status,), {}, None) for status in (302, 401, 403, 404)},
+    "transient": ((429, 503, 200), {}, True),
+}
 
 
 @pytest.mark.parametrize("token_source", ["variable", "ssm"])
 @pytest.mark.parametrize("answers", sorted(ANSWERS))
 def test_the_buildkite_token_never_shows(worlds, monkeypatch, capsys, token_source, answers):
-    """The plan step of a root build sends the Buildkite API token to the API, again after an
-    answer that a retry may repair, and puts it in nothing the builds of its tree print, log,
-    annotate, raise, set as meta-data, upload or store, whatever the API answers and wherever
-    the token was read; the root build passes when the API gives the pipelines in the end.
-    (Every job of
-    ``world.py`` holds the token too, and its ``Job.run`` fails a hook that prints it.)"""
-    received: list[str] = []
+    """Exercise both readers without exposing the token in a request to another host or output."""
+    # The API can echo the token in an invalid response.
+    #
+    # 1. Give both readers the same credential source and intercept the HTTP requests.
+    # 2. Drive both readers through a contested claim and a dependency lookup. Even an error
+    #    must keep the token out of logs, annotations, uploads and stored objects.
+
+    # 1. give both readers a credential source
+    received = []
     monkeypatch.setenv("BUILDKITE_ORGANIZATION_SLUG", "example")
     if token_source == "variable":
         monkeypatch.setenv("ARTIFACTS_BUILDKITE_TOKEN", TOKEN)
     else:
         monkeypatch.delenv("ARTIFACTS_BUILDKITE_TOKEN", raising=False)
-    monkeypatch.setattr(buildkite, "http_get", api(ANSWERS[answers], received))
-    monkeypatch.setattr(retry, "BACKOFF_BASE", 0)  # the pause before a retry, in seconds
+    monkeypatch.setattr(retry, "BACKOFF_BASE", 0)
     world = worlds(GRAPHS["diamond"])
-    world.pipelines = buildkite_pipelines(TokenParameter())
+    race = worlds({"app": ("core",), "core": ()})
+    producer = race.start("core", "master", None, {})
+    parent = race.start("app", "master", None, {})
+    assert race.advance(producer) and race.advance(parent)
+    child = race.start_child(parent, race.next_step(parent))
+    # The dependency has a plan already. Its first authenticated request is for the producer.
+    world.pipelines, race.producer_finished = buildkite_access(TokenParameter())
+    terminal = {
+        "pipeline": {"slug": "core"},
+        "number": producer.number,
+        "id": producer.id,
+        "state": "passed",
+        "blocked": False,
+        "finished_at": "2026-01-01T12:00:00.123Z",
+    }
+    statuses, changes, expected = ANSWERS[answers]
+    body = changes if isinstance(changes, bytes) else {**terminal, **changes}
+    path = f"core/builds/{producer.number}"
+    replies = {
+        path: [(s, body if s == 200 else TOKEN.encode()) for s in statuses],
+        "core": [
+            (s, {"repository": url("core"), "configuration": FIRST_STEP} if s == 200 else {})
+            for s in statuses
+        ],
+    }
+    monkeypatch.setattr(buildkite.HTTP, "request", api(replies, received))
 
+    # 2. drive both readers
+    before = race.store.objects.copy()
+    assert race.advance(child)
+    claim = layout.producer("", "core", race.plan(parent).projects["core"].key)
+    if expected is None:
+        assert race.play(child).state == "failed"
+        assert not race.agents.uploads[child.id]
+        assert race.store.objects == before
+    elif expected:
+        assert json.loads(race.store.objects[claim])["id"] == child.id
+        assert race.agents.meta_data[child.id]["snapshot-outcome"] == "built"
+    else:
+        assert race.next_step(child)["build"]["env"] == {"SNAPSHOT_WAIT_FOR": producer.id}
+        assert race.store.objects == before
+    assert not race.records()
     root_build = world.build("app")
-
+    assert root_build.state == ("passed" if statuses[-1] == 200 else "failed")
+    assert received.count("core") == received.count(path) == len(statuses)
     printed = capsys.readouterr()
-    kept = (world.agents.meta_data, world.agents.annotations, world.agents.uploads)
-    shown = [
-        printed.out,
-        printed.err,
-        *(line for b in world.builds for line in b.outputs),
-        *map(json.dumps, kept),
-    ]
-    assert root_build.state == ("passed" if ANSWERS[answers][-1] == 200 else "failed")
-    assert received and set(received) == {TOKEN}
-    assert [text for text in shown if TOKEN in text] == []
-    assert [key for key, body in world.store.objects.items() if TOKEN.encode() in body] == []
+    for simulation in (world, race):
+        agent = simulation.agents
+        kept = (agent.meta_data, agent.annotations, agent.uploads, agent.artifacts)
+        shown = [
+            printed.out,
+            printed.err,
+            *(line for b in simulation.builds for line in b.outputs),
+            *map(json.dumps, kept),
+        ]
+        assert [text for text in shown if TOKEN in text] == []
+        assert all(TOKEN.encode() not in body for body in simulation.store.objects.values())

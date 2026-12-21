@@ -1,8 +1,7 @@
 """Fakes behind the interfaces of the planning half, in memory: no network, no subprocess.
 
-- ``MemoryStore``: ``objects.Store`` (get, put, create once, list one level in key
-  order), each object with the time it was last written, one millisecond after
-  the write before.
+- ``MemoryStore`` models versioned reads, conditional writes and listings in key order.
+  Its clock advances a millisecond with each write.
 - ``Hosting``: repositories as commits of files, each after the commit it follows,
   branches and tags. ``FakeGit`` asks it what ``git.Git`` asks git; ``FakeCheckout``
   is one commit of it, as ``git.Checkout``.
@@ -29,8 +28,7 @@ EPOCH = datetime.datetime(2026, 11, 20, tzinfo=datetime.timezone.utc)
 
 
 class MemoryStore:
-    """The bucket as ``objects.Store`` sees it: None for an absent object, False for a
-    create that finds one."""
+    """Model ``objects.Store`` with equal tags for equal bodies, even across writes."""
 
     bucket = "example-artifacts"
     prefix = ""
@@ -44,14 +42,16 @@ class MemoryStore:
         self.objects[key] = body
         self.times[key] = EPOCH + datetime.timedelta(milliseconds=next(self.writes))
 
-    def get(self, key: str) -> bytes | None:
-        return self.objects.get(key)
+    def get_version(self, key: str) -> tuple[bytes, str] | None:
+        body = self.objects.get(key)
+        return None if body is None else (body, hashlib.sha256(body).hexdigest())
 
     def put(self, key: str, body: bytes, content_type: str) -> None:
         self.write(key, body)
 
-    def create(self, key: str, body: bytes, content_type: str) -> bool:
-        if key in self.objects:
+    def put_if_version(self, key: str, body: bytes, content_type: str, *, etag: str | None) -> bool:
+        current = self.get_version(key)
+        if etag != (None if current is None else current[1]):
             return False
         self.write(key, body)
         return True

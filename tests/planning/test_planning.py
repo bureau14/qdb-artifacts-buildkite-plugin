@@ -8,6 +8,7 @@ Graphs and templates come from ``builds.py``; the five sanitised real pipelines 
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 from pathlib import Path
 
@@ -21,14 +22,19 @@ from builds import (
     STEP_IDS,
     above,
     build_step,
+    check_step,
     entry,
     generated,
+    loaded,
     tops,
     tree,
 )
 from fakes import url
-from world import GIT_IDENTITY, git
+from world import GIT_IDENTITY, build_id, build_url, git
 
+from lib.job import Build
+from lib.layout import Folder
+from lib.manifest import Manifest, Promoted, Uploaded
 from lib.options import Options, options_of
 from lib.planning.git import RealGit, run_command
 from lib.planning.latest import latest_download
@@ -304,6 +310,56 @@ def test_the_rewrite_writes_the_key_of_every_step_a_download_of_another_project_
                 False,
                 False,
             )
+
+
+# Buildkite accepts either a switch or a list of conditions for automatic retries.
+RETRIES = {
+    "absent": {},
+    "automatic": {"retry": {"automatic": True}},
+    "manual": {"retry": {"manual": {"allowed": True}}},
+    "combined": {"retry": {"automatic": [{"exit_status": -1, "limit": 2}], "manual": True}},
+}
+
+
+@pytest.mark.parametrize("retry", sorted(RETRIES))
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
+def test_planned_writers_require_a_fresh_build(grouped, retry):
+    """Only retained writers in a pipeline with promotions lose manual retries."""
+    # The same retry map reaches four jobs with different roles.
+    #
+    # 1. Split upload from promotion so a check that protects only one writer fails.
+    # 2. Compare both writers with the replacement and the untouched reader.
+    # 3. Remove the promotion so the same upload no longer competes for a key.
+
+    # 1. split upload from promotion
+    settings = RETRIES[retry]
+    upload = loaded(build_step("app", "linux", [], promotes=False))
+    promote = loaded(check_step("app", "linux", "build"))
+    complete = loaded(build_step("app", "macos", []))
+    read = {"download": {"projects": [entry("app", MASTER, step="build", variant="linux")]}}
+    download = {"command": "test", "plugins": [{f"{PLUGIN}#master": read}]}
+    # Shared settings model steps that inherit the same retry rules from a YAML anchor.
+    steps = [{**s, **settings} for s in (upload, promote, complete, download)]
+    doc = {"steps": [{"group": "build", "steps": steps}] if grouped else steps}
+    original = copy.deepcopy(doc)
+    build = Build(build_id(1), 1, build_url("app", 1))
+    promoted = Promoted("2026-01-01T00:00:00.000Z", "master", build)
+    made = {Folder("macos", "build"): Manifest((), Uploaded("master", build), promoted)}
+    rewrite = Rewrite("app", KEY, PLUGIN_COMMIT, {}, {}, made)
+
+    # 2. compare both writers
+    out = leaf_steps(planned(doc, steps_of(doc), rewrite))
+    for writer in out[:2]:
+        assert writer["retry"] == {**settings.get("retry", {}), "manual": False}
+    # The completion runs no plugin and has none of the writer's retry settings.
+    assert "plugins" not in out[2] and "retry" not in out[2]
+    assert out[3].get("retry") == settings.get("retry")
+
+    # 3. remove the promotion
+    only_upload = {"steps": steps[:1]}
+    kept = planned(only_upload, steps_of(only_upload), rewrite)
+    assert kept["steps"][0].get("retry") == settings.get("retry")
+    assert doc == original
 
 
 # ---------------------------------------------------------------------------
